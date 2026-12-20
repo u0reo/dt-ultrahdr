@@ -15,6 +15,34 @@ numpy / Pillow でトーンマップ、libultrahdr の `ultrahdr_app` で Ultra 
 
 ## Docker で使う（推奨）
 
+### docker-run.sh を使う
+
+リポジトリ同梱の `docker-run.sh` を使うと、read-only・cap-drop=ALL・`/tmp` tmpfs などの
+オプションを毎回書かずに実行できます。入力ディレクトリは読み取り専用、出力先ディレクトリは
+書き込み可能でマウントし、ホストの uid/gid に合わせて実行します。
+
+```sh
+./docker-run.sh input.ARW output.jpg
+
+# 環境変数はホストからでもスクリプトの引数でも渡せる
+OUTPUT_MODE=srgb MAX_DIM=2048 ./docker-run.sh input.ARW output.jpg
+./docker-run.sh OUTPUT_MODE=srgb input.ARW output.jpg
+
+# RAM を節約して /tmp をディスク上に置く
+./docker-run.sh --disk-tmp input.ARW output.jpg
+
+# イメージを明示
+./docker-run.sh --image ghcr.io/<owner>/dt-ultrahdr:latest input.ARW output.jpg
+```
+
+- ローカルに `dt-ultrahdr:latest` があればそれを、無ければ git の `origin` から
+  `ghcr.io/<owner>/<repo>:latest` を使います（`DT_IMAGE` / `--image` で上書き可能）。
+- 既定の `/tmp` は tmpfs（`size=1g`）。`--disk-tmp` では `/var/tmp` に作った一時ディレクトリを
+  `/tmp` にマウントし、終了時に削除します（`DT_DISK_TMP_DIR` で親ディレクトリを変更可能）。
+- `./docker-run.sh --help` で全オプションを表示します。
+
+### docker run を直接使う
+
 GHCR に公開されるイメージを使うと、依存パッケージや `ultrahdr_app` を用意せずに現像できます。
 `<owner>` は GitHub のアカウント／組織名に置き換えてください。
 
