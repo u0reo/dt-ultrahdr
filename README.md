@@ -200,6 +200,63 @@ OUTPUT_MODE=srgb MAX_DIM=2048 ./dt-ultrahdr.py input.ARW output_srgb.jpg
 
 `./dt-ultrahdr.py --help` で全オプションを確認できます。
 
+## 並列処理
+
+複数枚の RAW は、スクリプトの外側でファイルごとに並列実行できます。
+1 プロセスあたりフル解像度で一時ファイルがピーク約 700MB になり、darktable と
+numpy もメモリを使うため、並列数は RAM に合わせて調整してください。
+4 コア / 3.7GiB 程度の環境では、まず `-P 2`（2 並列）・`THREADS=2` 程度が目安です。
+
+### Docker（`docker-run.sh`）で並列実行
+
+並列実行時は、各コンテナの `/tmp` が tmpfs で RAM を消費しないよう
+`--disk-tmp` を付けるのがおすすめです。
+
+`xargs -P` を使う例（追加ツール不要）:
+
+```sh
+mkdir -p out
+find . -maxdepth 1 -iname '*.arw' -print0 |
+  THREADS=2 xargs -0 -n 1 -P 2 sh -c '
+    src=$1
+    name=$(basename "$src")
+    ./docker-run.sh --disk-tmp "$src" "out/${name%.*}.jpg"
+  ' _
+```
+
+GNU parallel を使う例（進捗表示や失敗時の停止が便利）:
+
+```sh
+# Debian / Ubuntu: sudo apt install parallel
+# Alpine:          sudo apk add parallel
+mkdir -p out
+parallel -j 2 --bar --halt now,fail=1 \
+  ./docker-run.sh --disk-tmp {} out/{/.}.jpg ::: *.arw
+```
+
+### Docker を使わない場合の並列実行
+
+ホストの `/tmp` が tmpfs の場合は、`TMPDIR` をディスク上のディレクトリに向けてください。
+
+```sh
+mkdir -p out .tmp
+find . -maxdepth 1 -iname '*.arw' -print0 |
+  TMPDIR="$PWD/.tmp" THREADS=2 xargs -0 -n 1 -P 2 sh -c '
+    src=$1
+    name=$(basename "$src")
+    ./dt-ultrahdr.py "$src" "out/${name%.*}.jpg"
+  ' _
+```
+
+GNU parallel の場合は `-j` で並列数、`--bar` で進捗、`--eta` で残り時間、
+`--dry-run` で実行内容の確認ができます。
+
+```sh
+mkdir -p out .tmp
+parallel -j 2 --bar --halt now,fail=1 \
+  env TMPDIR="$PWD/.tmp" THREADS=2 ./dt-ultrahdr.py {} out/{/.}.jpg ::: *.arw
+```
+
 ## 主な環境変数
 
 | 変数 | 既定値 | 説明 |
