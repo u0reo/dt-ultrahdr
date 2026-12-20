@@ -28,7 +28,7 @@ numpy / Pillow でトーンマップ、libultrahdr の `ultrahdr_app` で Ultra 
 | `SATURATION` | `1.0` | 彩度係数 0..2 | ○ |
 | `LENS_PROFILE` | `auto` | `auto` / `none` / `embedded` / Lensfun レンズ名 | ○ |
 | `LENS_CAMERA` | 空 | レンズ名指定時のカメラ Model 上書き | ○ |
-| `HDR_MAX_NITS` | `1000` | ゲインマップの HDR 上限（nit） | ○ |
+| `HDR_MAX_NITS` | `auto` | Ultra HDR の HDR 上限（nit）。`auto` はゲインマップ解像度のブロック平均ピーク（最大 RGB）を 1000 nit 単位で切り上げて、さらに +1000 した値（下限 1000・上限 10000）、数値は 203..10000 で固定 | ○ |
 | `MAX_DIM` | `0` | 出力長辺の最大ピクセル数（0 = 元サイズ） | ○ |
 | `JPEG_QUALITY` | `95` | ベース SDR JPEG の品質 | ○ |
 | `GAINMAP_QUALITY` | `95` | ゲインマップ JPEG の品質 | ○ |
@@ -38,6 +38,21 @@ numpy / Pillow でトーンマップ、libultrahdr の `ultrahdr_app` で Ultra 
 | `TMPDIR` | `/tmp` | 一時ファイル置き場（PFM が約 290 MB になるため、小さな tmpfs の場合は別ディスクを指定） | ×（`DT_DISK_TMP=1` で切替） |
 | `VERBOSE` | `0` | `1` で darktable / 処理ログを表示 | ○ |
 | `KEEP_TEMP` | `0` | `1` で一時ディレクトリを終了時に保持 | ×（コンテナ終了時に破棄） |
+
+`HDR_MAX_NITS=auto`（既定）は、ゲインマップ生成と同じ
+`GAINMAP_SCALE`×`GAINMAP_SCALE` のブロック平均で HDR 実効ピーク輝度（最大 RGB）を
+求め、1000 nit 単位で切り上げたうえでさらに 1000 nit を加えた値をターゲット表示ピーク
+（`hdrCapacityMax`）に使います（下限 1000・上限 10000）。たとえば実効ピークが
+0 nit なら 1000 nit、1〜1000 nit なら 2000 nit、1000〜2000 nit なら 3000 nit です。ブロック平均により
+1〜2 画素の孤立した超高輝度に引っ張られるのを防ぎ、+1000 nit の余裕でゲインマップ
+復元時の局所的なオーバーシュートも吸収します。HDR 画素自体は PQ 上限の 10000 nit
+まで保持します。UserComment には `hdr_max_nits=auto` と実際に使った
+`hdr_max_nits_effective=<nit>` を記録します。
+
+数値で固定すると、その値を HDR 画素のクリップ上限とターゲット表示ピークの両方に
+使います。1000 は 1000 nit 級の端末向け、2600 は S26 Ultra の表示ピーク（約 2600 nit）
+に合わせる場合の目安です。10000 は現行端末には過剰で、表示側でゲインマップが
+部分的にしか適用されずハイライトが控えめに見えることがあります。
 
 `docker-run.sh` 固有の環境変数:
 

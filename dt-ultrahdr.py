@@ -356,7 +356,10 @@ def usage() -> str:
                                例 "FE 28-70mm f/3.5-5.6 OSS" (exiftool が必要)
   LENS_CAMERA=           LENS_PROFILE をレンズ名で指定した際のカメラ
                          Model 上書き (例: ILCE-7M3)。exiftool を使用。
-  HDR_MAX_NITS=1000      ゲインマップの HDR 上限 (nit)、203..10000
+  HDR_MAX_NITS=auto      Ultra HDR の HDR 上限 (nit)。auto はゲインマップ
+                         解像度のブロック平均ピーク (最大 RGB) を 1000 nit
+                         単位で切り上げて、さらに +1000 した値
+                         (下限 1000、上限 10000)。数値で固定 (203..10000)
   MAX_DIM=0              出力長辺の最大ピクセル数。0 = 元サイズ
   JPEG_QUALITY=95        ベース SDR JPEG の品質 1..100
   GAINMAP_QUALITY=95     ゲインマップ JPEG の品質 1..100
@@ -395,6 +398,19 @@ def parse_cli(argv):
         else:
             break
     return argv[i:]
+
+
+def resolve_auto_nits(peak_nits):
+    """写真の実効ピーク輝度から Ultra HDR のターゲット表示ピークを決める。
+
+    1000 nit 単位で切り上げた値に、さらに 1000 nit を加える
+    (0 -> 1000, 1..1000 -> 2000, 1000.1..2000 -> 3000, ...)。
+    上限は 10000 nit。
+    """
+    if not math.isfinite(peak_nits) or peak_nits <= 0.0:
+        return 1000.0
+    value = math.ceil(peak_nits / 1000.0) * 1000.0 + 1000.0
+    return min(10000.0, max(1000.0, value))
 
 
 def env_float(name, default, lo, hi):
@@ -514,6 +530,50 @@ def pq_oetf(v):
     return np.power((c1 + c2 * p) / (np.float32(1.0) + c3 * p), m2)
 
 
+def pq_eotf(v):
+    """PQ 符号値 (0..1) を 10000 nit = 1.0 の相対輝度に戻す。"""
+    v = np.clip(v, np.float32(0.0), np.float32(1.0))
+    m1 = np.float32(2610.0 / 16384.0)
+    m2 = np.float32(2523.0 / 4096.0 * 128.0)
+    c1 = np.float32(3424.0 / 4096.0)
+    c2 = np.float32(2413.0 / 4096.0 * 32.0)
+    c3 = np.float32(2392.0 / 4096.0 * 32.0)
+    p = np.power(v, np.float32(1.0) / m2)
+    return np.power(np.maximum(p - c1, np.float32(0.0))
+                    / (c2 - c3 * p), np.float32(1.0 / m1))
+
+
+def encode_ultrahdr(ultrahdr_app, hdr_raw, base_jpg, width, height,
+                    gainmap_scale, gainmap_quality, target_nits, out_path,
+                    tmp, verbose=False):
+    """ultrahdr_app で Ultra HDR JPEG を生成する。"""
+    cmd = [
+        ultrahdr_app, "-m", "0",
+        "-p", hdr_raw,
+        "-i", base_jpg,
+        "-w", str(width), "-h", str(height),
+        "-C", "1", "-c", "1", "-t", "2", "-a", "5",
+        "-s", str(gainmap_scale),
+        "-Q", str(gainmap_quality),
+        "-D", "1", "-k", "1",
+        "-L", "%g" % target_nits,
+        "-z", out_path,
+    ]
+    if verbose:
+        res = subprocess.run(cmd)
+    else:
+        log_path = os.path.join(tmp, "ultrahdr.log")
+        with open(log_path, "wb") as log_f:
+            res = subprocess.run(cmd, stdout=log_f, stderr=subprocess.STDOUT)
+        if res.returncode != 0:
+            with open(log_path, "rb") as log_f:
+                sys.stderr.write(log_f.read().decode("utf-8", "replace"))
+    if res.returncode != 0:
+        die("ultrahdr_app が失敗しました")
+    if not os.path.exists(out_path) or not os.path.getsize(out_path):
+        die("ultrahdr_app が出力ファイルを作成しませんでした")
+
+
 def srgb_oetf(v):
     v = np.clip(v, np.float32(0.0), np.float32(1.0))
     return np.where(
@@ -621,8 +681,12 @@ def get_crop_rect(input_path, W, H, verbose=False):
 
 def build_params_comment(output_mode, ev, dro, contrast, saturation,
                          lens_profile, lens_camera, hdr_max_nits, max_dim,
-                         jpeg_quality, gainmap_quality, gainmap_scale):
+                         jpeg_quality, gainmap_quality, gainmap_scale,
+                         hdr_auto=False, hdr_effective_nits=None):
     """出力 JPEG の EXIF UserComment に記録する適用オプション (key=value,...)。"""
+    hdr_params = [("hdr_max_nits", "auto" if hdr_auto else float(hdr_max_nits))]
+    if hdr_auto and hdr_effective_nits is not None:
+        hdr_params.append(("hdr_max_nits_effective", float(hdr_effective_nits)))
     params = [
         ("tool", "dt-ultrahdr"),
         ("format", 1),
@@ -633,7 +697,7 @@ def build_params_comment(output_mode, ev, dro, contrast, saturation,
         ("saturation", float(saturation)),
         ("lens_profile", lens_profile),
         ("lens_camera", lens_camera),
-        ("hdr_max_nits", float(hdr_max_nits)),
+        *hdr_params,
         ("max_dim", int(max_dim)),
         ("jpeg_quality", int(jpeg_quality)),
         ("gainmap_quality", int(gainmap_quality)),
@@ -730,7 +794,12 @@ def process(args):
         ev_scale = np.float32(2.0 ** args.ev)
         pivot = np.float32(math.log2(0.18))
         eps = np.float32(1e-4)
+        hdr_auto = bool(getattr(args, "hdr_auto", False))
+        gainmap_scale = int(getattr(args, "gainmap_scale", 1))
         chunk_rows = 128
+        if hdr_auto and gainmap_scale > 1:
+            # ゲインマップのブロック境界とチャンク境界を揃える
+            chunk_rows = ((chunk_rows + gainmap_scale - 1) // gainmap_scale) * gainmap_scale
         luma_r = np.float32(0.22897456)   # Display P3 D65 の輝度係数
         luma_g = np.float32(0.69173852)
         luma_b = np.float32(0.07928691)
@@ -770,6 +839,8 @@ def process(args):
         sdr_knee = np.float32(0.70)
         hdr_max = np.float32(args.hdr_max)
         sdr_white_nits = np.float32(203.0)
+        hdr_peak_nits = 0.0
+        hdr_raw_peak_nits = 0.0
 
         out8 = np.empty((CH, CW, 3), dtype=np.uint8)
         hdr_f = open(args.out_hdr, "wb") if args.mode == "ultrahdr" else None
@@ -820,10 +891,34 @@ def process(args):
                 if hdr_f is not None:
                     nits = X * sdr_white_nits
                     np.clip(nits, np.float32(0.0), hdr_max, out=nits)
+                    if hdr_auto and gainmap_scale <= 1:
+                        peak = float(nits.max())
+                        if peak > hdr_peak_nits:
+                            hdr_peak_nits = peak
                     nits *= np.float32(1.0 / 10000.0)
                     pq = pq_oetf(nits)
                     codes = np.floor(pq * np.float32(1023.0) + np.float32(0.5))
                     np.clip(codes, np.float32(0.0), np.float32(1023.0), out=codes)
+                    if hdr_auto:
+                        raw_peak = float(nits.max()) * 10000.0
+                        if raw_peak > hdr_raw_peak_nits:
+                            hdr_raw_peak_nits = raw_peak
+                    if hdr_auto and gainmap_scale > 1:
+                        # ultrahdr_app はゲインマップを scale x scale の
+                        # 平均値から作るため、同じブロック平均で実効ピークを測る。
+                        rows = codes.shape[0]
+                        br = (rows // gainmap_scale) * gainmap_scale
+                        bc = (CW // gainmap_scale) * gainmap_scale
+                        if br > 0 and bc > 0:
+                            block = codes[:br, :bc, :].reshape(
+                                br // gainmap_scale, gainmap_scale,
+                                bc // gainmap_scale, gainmap_scale, 3).mean(axis=(1, 3))
+                            block_nits = pq_eotf(block * np.float32(1.0 / 1023.0)) \
+                                * np.float32(10000.0)
+                            peak = float(block_nits.max())
+                            if peak > hdr_peak_nits:
+                                hdr_peak_nits = peak
+                            del block, block_nits
                     codes = codes.astype(np.uint32)
                     packed = (
                         codes[..., 0]
@@ -883,7 +978,9 @@ def process(args):
         del out8
         log(verbose, "保存しました %s (%dx%d, 品質=%d, %s)"
             % (args.out_sdr, CW, CH, args.quality, args.mode))
-        return CW, CH
+        if hdr_auto and hdr_peak_nits <= 0.0:
+            hdr_peak_nits = hdr_raw_peak_nits
+        return CW, CH, hdr_peak_nits
     finally:
         pfm.close()
 
@@ -908,7 +1005,20 @@ def main(argv=None):
     lens_profile = os.environ.get("LENS_PROFILE", "auto")
     lens_camera = os.environ.get("LENS_CAMERA", "")
     output_mode = os.environ.get("OUTPUT_MODE", "ultrahdr")
-    hdr_max_nits = env_float("HDR_MAX_NITS", 1000, 203, 10000)
+    hdr_raw = os.environ.get("HDR_MAX_NITS", "auto").strip()
+    if hdr_raw.lower() == "auto":
+        hdr_auto = True
+        hdr_max_nits = 10000.0
+    else:
+        hdr_auto = False
+        try:
+            hdr_max_nits = float(hdr_raw)
+        except ValueError:
+            die("HDR_MAX_NITS は 'auto' または 203..10000 の数値で指定してください "
+                "(指定値: %s)" % hdr_raw)
+        if not (203.0 <= hdr_max_nits <= 10000.0):
+            die("HDR_MAX_NITS は [203, 10000] の範囲で指定してください (指定値: %s)"
+                % hdr_raw)
     gainmap_scale = env_int("GAINMAP_SCALE", 4, 1, 128)
     jpeg_quality = env_int("JPEG_QUALITY", 95, 1, 100)
     gainmap_quality = env_int("GAINMAP_QUALITY", 95, 1, 100)
@@ -1092,11 +1202,13 @@ def main(argv=None):
             pfm=scene_pfm, out_sdr=base_jpg, out_hdr=hdr_raw,
             mode=output_mode, ev=ev, dro=dro, contrast=contrast,
             saturation=saturation, hdr_max=hdr_max_nits,
+            hdr_auto=hdr_auto,
+            gainmap_scale=gainmap_scale,
             quality=jpeg_quality, icc=base_icc, verbose=verbose,
             input_path=input_path,
         )
         try:
-            W, H = process(args)
+            W, H, hdr_peak_nits = process(args)
         except Exception as exc:
             if verbose:
                 import traceback
@@ -1105,36 +1217,22 @@ def main(argv=None):
                 print("%s: 処理エラー: %s" % (PROG, exc), file=sys.stderr)
             return 1
 
+        hdr_effective_nits = None
         # ------------------------------------------------------- 最終出力
         if output_mode == "ultrahdr":
-            log(verbose, "ultrahdr_app: %dx%d, ゲインマップ縮小率=%d, HDR 上限=%g nit"
-                % (W, H, gainmap_scale, hdr_max_nits))
             final_jpg = os.path.join(tmp, "final.jpg")
-            cmd = [
-                ultrahdr_app, "-m", "0",
-                "-p", hdr_raw,
-                "-i", base_jpg,
-                "-w", str(W), "-h", str(H),
-                "-C", "1", "-c", "1", "-t", "2", "-a", "5",
-                "-s", str(gainmap_scale),
-                "-Q", str(gainmap_quality),
-                "-D", "1", "-k", "1",
-                "-L", "%g" % hdr_max_nits,
-                "-z", final_jpg,
-            ]
-            if verbose:
-                res = subprocess.run(cmd)
+            if hdr_auto:
+                hdr_effective_nits = resolve_auto_nits(hdr_peak_nits)
+                log(verbose, "HDR ピーク %.1f nit -> 上限 %g nit"
+                    % (hdr_peak_nits, hdr_effective_nits))
             else:
-                log_path = os.path.join(tmp, "ultrahdr.log")
-                with open(log_path, "wb") as log_f:
-                    res = subprocess.run(cmd, stdout=log_f, stderr=subprocess.STDOUT)
-                if res.returncode != 0:
-                    with open(log_path, "rb") as log_f:
-                        sys.stderr.write(log_f.read().decode("utf-8", "replace"))
-            if res.returncode != 0:
-                die("ultrahdr_app が失敗しました")
-            if not os.path.getsize(final_jpg):
-                die("ultrahdr_app が出力ファイルを作成しませんでした")
+                hdr_effective_nits = hdr_max_nits
+            log(verbose, "ultrahdr_app: %dx%d, ゲインマップ縮小率=%d, "
+                "HDR 上限=%g nit"
+                % (W, H, gainmap_scale, hdr_effective_nits))
+            encode_ultrahdr(
+                ultrahdr_app, hdr_raw, base_jpg, W, H, gainmap_scale,
+                gainmap_quality, hdr_effective_nits, final_jpg, tmp, verbose)
         else:
             if not os.path.getsize(base_jpg):
                 die("プロセッサが出力 JPEG を作成しませんでした")
@@ -1143,7 +1241,8 @@ def main(argv=None):
         comment = build_params_comment(
             output_mode, ev, dro, contrast, saturation, lens_profile,
             lens_camera, hdr_max_nits, max_dim, jpeg_quality,
-            gainmap_quality, gainmap_scale)
+            gainmap_quality, gainmap_scale,
+            hdr_auto=hdr_auto, hdr_effective_nits=hdr_effective_nits)
         copy_exif(input_path, final_jpg, W, H, verbose, comment,
                   exiftool_config)
 
