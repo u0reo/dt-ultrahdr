@@ -13,6 +13,37 @@ numpy / Pillow でトーンマップ、libultrahdr の `ultrahdr_app` で Ultra 
 - 適用オプションは EXIF `UserComment` に `key=value,key=value,...` 形式で記録
 - ベース JPEG は 4:2:2・品質 95（`JPEG_QUALITY=95`）、ゲインマップは 1/4 スケール・品質 95
 
+## 主な環境変数
+
+`docker-run.sh` 列は、ラッパーがホスト環境からコンテナへ自動で渡すかどうかです。
+`×` の変数は `docker-run.sh` では指定できません（`docker run` を直接使うか、
+ラッパー側の `DT_*` を使用してください）。
+
+| 変数 | 既定値 | 説明 | docker-run.sh |
+| --- | --- | --- | :---: |
+| `OUTPUT_MODE` | `ultrahdr` | `ultrahdr`（Display P3 Ultra HDR）または `srgb`（SDR sRGB） | ○ |
+| `EXPOSURE_EV` | `auto` | 露出補正（段）。`auto` は RAW の撮影時露出補正を適用、数値で上書き | ○ |
+| `DRO_STRENGTH` | `0` | DRO 風ローカルトーン補正の強さ 0..1 | ○ |
+| `CONTRAST` | `1.0` | S カーブの強さ 0..2 | ○ |
+| `SATURATION` | `1.0` | 彩度係数 0..2 | ○ |
+| `LENS_PROFILE` | `auto` | `auto` / `none` / `embedded` / Lensfun レンズ名 | ○ |
+| `LENS_CAMERA` | 空 | レンズ名指定時のカメラ Model 上書き | ○ |
+| `HDR_MAX_NITS` | `1000` | ゲインマップの HDR 上限（nit） | ○ |
+| `MAX_DIM` | `0` | 出力長辺の最大ピクセル数（0 = 元サイズ） | ○ |
+| `JPEG_QUALITY` | `95` | ベース SDR JPEG の品質 | ○ |
+| `GAINMAP_QUALITY` | `95` | ゲインマップ JPEG の品質 | ○ |
+| `GAINMAP_SCALE` | `4` | ゲインマップの縮小率 | ○ |
+| `THREADS` | `nproc` | darktable のワーカースレッド数 | ○ |
+| `ULTRAHDR_APP` | 自動検索 | `ultrahdr_app` のパス | ×（コンテナ内のバイナリを使用） |
+| `TMPDIR` | `/tmp` | 一時ファイル置き場（PFM が約 290 MB になるため、小さな tmpfs の場合は別ディスクを指定） | ×（`DT_DISK_TMP=1` で切替） |
+| `VERBOSE` | `0` | `1` で darktable / 処理ログを表示 | ○ |
+| `KEEP_TEMP` | `0` | `1` で一時ディレクトリを終了時に保持 | ×（コンテナ終了時に破棄） |
+
+`docker-run.sh` 固有の環境変数:
+
+- `DT_IMAGE`: 使用する Docker イメージ
+- `DT_DISK_TMP=1`: `/tmp` を tmpfs ではなくディスク上の一時ディレクトリにする
+
 ## Docker で使う（推奨）
 
 ### docker-run.sh を使う
@@ -24,22 +55,21 @@ numpy / Pillow でトーンマップ、libultrahdr の `ultrahdr_app` で Ultra 
 ```sh
 ./docker-run.sh input.ARW output.jpg
 
-# 環境変数はホストからでもスクリプトの引数でも渡せる
+# 現像オプションやラップされたスクリプト設定は環境変数で渡す
 OUTPUT_MODE=srgb MAX_DIM=2048 ./docker-run.sh input.ARW output.jpg
-./docker-run.sh OUTPUT_MODE=srgb input.ARW output.jpg
 
 # RAM を節約して /tmp をディスク上に置く
-./docker-run.sh --disk-tmp input.ARW output.jpg
+DT_DISK_TMP=1 ./docker-run.sh input.ARW output.jpg
 
 # イメージを明示
-./docker-run.sh --image ghcr.io/<owner>/dt-ultrahdr:latest input.ARW output.jpg
+DT_IMAGE=ureo/dt-ultrahdr ./docker-run.sh input.ARW output.jpg
 ```
 
-- ローカルに `dt-ultrahdr:latest` があればそれを、無ければ git の `origin` から
-  `ghcr.io/<owner>/<repo>:latest` を使います（`DT_IMAGE` / `--image` で上書き可能）。
-- 既定の `/tmp` は tmpfs（`size=1g`）。`--disk-tmp` では `/var/tmp` に作った一時ディレクトリを
-  `/tmp` にマウントし、終了時に削除します（`DT_DISK_TMP_DIR` で親ディレクトリを変更可能）。
-- `./docker-run.sh --help` で全オプションを表示します。
+- ローカルに `dt-ultrahdr` があればそれを、無ければ Docker Hub の
+  `ureo/dt-ultrahdr` を使います（`DT_IMAGE` で上書き可能）。
+- 既定の `/tmp` は tmpfs（`size=1g`）。`DT_DISK_TMP=1` では `/var/tmp` に作った一時ディレクトリを
+  `/tmp` にマウントし、終了時に削除します。
+- 引数が足りない場合はスクリプト内の `##` コメントから使い方を表示します。
 
 ### docker run を直接使う
 
@@ -210,7 +240,7 @@ numpy もメモリを使うため、並列数は RAM に合わせて調整して
 ### Docker（`docker-run.sh`）で並列実行
 
 並列実行時は、各コンテナの `/tmp` が tmpfs で RAM を消費しないよう
-`--disk-tmp` を付けるのがおすすめです。
+`DT_DISK_TMP=1` を環境変数で指定するのがおすすめです。
 
 `xargs -P` を使う例（追加ツール不要）:
 
@@ -220,7 +250,7 @@ find . -maxdepth 1 -iname '*.arw' -print0 |
   THREADS=2 xargs -0 -n 1 -P 2 sh -c '
     src=$1
     name=$(basename "$src")
-    ./docker-run.sh --disk-tmp "$src" "out/${name%.*}.jpg"
+    DT_DISK_TMP=1 ./docker-run.sh "$src" "out/${name%.*}.jpg"
   ' _
 ```
 
@@ -231,7 +261,7 @@ GNU parallel を使う例（進捗表示や失敗時の停止が便利）:
 # Alpine:          sudo apk add parallel
 mkdir -p out
 parallel -j 2 --bar --halt now,fail=1 \
-  ./docker-run.sh --disk-tmp {} out/{/.}.jpg ::: *.arw
+  env DT_DISK_TMP=1 ./docker-run.sh {} out/{/.}.jpg ::: *.arw
 ```
 
 ### Docker を使わない場合の並列実行
@@ -256,28 +286,6 @@ mkdir -p out .tmp
 parallel -j 2 --bar --halt now,fail=1 \
   env TMPDIR="$PWD/.tmp" THREADS=2 ./dt-ultrahdr.py {} out/{/.}.jpg ::: *.arw
 ```
-
-## 主な環境変数
-
-| 変数 | 既定値 | 説明 |
-| --- | --- | --- |
-| `OUTPUT_MODE` | `ultrahdr` | `ultrahdr`（Display P3 Ultra HDR）または `srgb`（SDR sRGB） |
-| `EXPOSURE_EV` | `auto` | 露出補正（段）。`auto` は RAW の撮影時露出補正を適用、数値で上書き |
-| `DRO_STRENGTH` | `0` | DRO 風ローカルトーン補正の強さ 0..1 |
-| `CONTRAST` | `1.0` | S カーブの強さ 0..2 |
-| `SATURATION` | `1.0` | 彩度係数 0..2 |
-| `LENS_PROFILE` | `auto` | `auto` / `none` / `embedded` / Lensfun レンズ名 |
-| `LENS_CAMERA` | 空 | レンズ名指定時のカメラ Model 上書き |
-| `HDR_MAX_NITS` | `1000` | ゲインマップの HDR 上限（nit） |
-| `MAX_DIM` | `0` | 出力長辺の最大ピクセル数（0 = 元サイズ） |
-| `JPEG_QUALITY` | `95` | ベース SDR JPEG の品質 |
-| `GAINMAP_QUALITY` | `95` | ゲインマップ JPEG の品質 |
-| `GAINMAP_SCALE` | `4` | ゲインマップの縮小率 |
-| `THREADS` | `nproc` | darktable のワーカースレッド数 |
-| `ULTRAHDR_APP` | 自動検索 | `ultrahdr_app` のパス |
-| `TMPDIR` | `/tmp` | 一時ファイル置き場（PFM が約 290 MB になるため、小さな tmpfs の場合は別ディスクを指定） |
-| `VERBOSE` | `0` | `1` で darktable / 処理ログを表示 |
-| `KEEP_TEMP` | `0` | `1` で一時ディレクトリを終了時に保持 |
 
 ## GitHub Actions によるイメージビルド
 
