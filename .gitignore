@@ -1,0 +1,12 @@
+.tmp/
+__pycache__/
+*.pyc
+*.bak
+*.arw
+*.ARW
+*.jpg
+*.JPG
+*.jpeg
+*.JPEG
+*.png
+*.exiftool.txt

@@ -1,0 +1,167 @@
+# dt-ultrahdr
+
+Sony ARW などの RAW を **Ultra HDR JPEG**（Display P3 ベース画像 + ゲインマップ）または
+SDR **sRGB JPEG** に現像するスクリプトです。darktable-cli でシーンリニア現像し、
+numpy / Pillow でトーンマップ、libultrahdr の `ultrahdr_app` で Ultra HDR を生成します。
+
+- ホワイトバランスは RAW の撮影時設定（as-shot）を使用
+- 露出補正は RAW の `ExposureCompensation` を自動適用（`EXPOSURE_EV=auto`）
+- レンズ補正は RAW 内蔵メタデータ優先、無ければ Lensfun にフォールバック
+- 出力は RAW の `DefaultCropOrigin` / `DefaultCropSize` でクロップし、`Orientation` の向きで保存
+- 元 RAW の標準 EXIF・GPS・Sony メーカーノートを出力 JPEG に引き継ぐ
+  （向き補正済みのため `Orientation=1`、画像サイズ更新、Sony IDC の ARW 編集履歴は除外）
+- 適用オプションは EXIF `UserComment` に `key=value,key=value,...` 形式で記録
+- ベース JPEG は 4:2:2・品質 95（`JPEG_QUALITY=95`）、ゲインマップは 1/4 スケール・品質 95
+
+## Docker で使う（推奨）
+
+GHCR に公開されるイメージを使うと、依存パッケージや `ultrahdr_app` を用意せずに現像できます。
+`<owner>` は GitHub のアカウント／組織名に置き換えてください。
+
+```sh
+docker pull ghcr.io/<owner>/dt-ultrahdr:latest
+
+docker run --rm \
+  -v "$PWD:$PWD" -w "$PWD" \
+  --user "$(id -u):$(id -g)" \
+  ghcr.io/<owner>/dt-ultrahdr:latest \
+  input.ARW output.jpg
+```
+
+- 入出力ファイルはホストのカレントディレクトリを同じパスでマウントしているため、
+  相対パスでも絶対パスでも指定できます。
+- `--user "$(id -u):$(id -g)"` を付けると出力ファイルが自分の所有権になります（省略時は root 所有）。
+- 環境変数は `-e` で渡します。
+
+```sh
+# SDR sRGB JPEG を出力
+docker run --rm -v "$PWD:$PWD" -w "$PWD" \
+  -e OUTPUT_MODE=srgb \
+  ghcr.io/<owner>/dt-ultrahdr:latest input.ARW output_srgb.jpg
+
+# 露出補正・出力サイズを上書き
+docker run --rm -v "$PWD:$PWD" -w "$PWD" \
+  -e EXPOSURE_EV=-0.7 -e MAX_DIM=2048 \
+  ghcr.io/<owner>/dt-ultrahdr:latest input.ARW output_small.jpg
+```
+
+### ローカルでイメージをビルドする
+
+```sh
+docker build -t dt-ultrahdr:latest .
+
+docker run --rm -v "$PWD:$PWD" -w "$PWD" --user "$(id -u):$(id -g)" \
+  dt-ultrahdr:latest input.ARW output.jpg
+```
+
+Dockerfile は Alpine 3.25 の multi-stage ビルドです。builder ステージで
+libultrahdr v2.0.2 の `ultrahdr_app` を静的リンクでビルドし、runtime ステージに
+darktable・exiftool・Python・numpy・Pillow と一緒に同梱します。
+ビルド引数 `ALPINE_VERSION` / `ULTRAHDR_VERSION` でバージョンを変更できます。
+
+複数アーキテクチャ向けにビルドしてレジストリへ push する場合（Buildx）:
+
+```sh
+docker buildx build \
+  --platform linux/amd64,linux/arm64 \
+  -t ghcr.io/<owner>/dt-ultrahdr:latest \
+  --push .
+```
+
+ローカルで単一アーキテクチャのイメージを読み込む場合は `--platform linux/arm64`
+（またはホストに合わせたアーキテクチャ）と `--load` を指定します。
+
+## Docker を使わない場合
+
+### 依存パッケージ
+
+- darktable（`darktable-cli` を含むもの。4.2 以降 / 5.x で動作確認）
+- exiftool（Perl 版 `Image::ExifTool`）
+- Python 3 + numpy + Pillow
+- `ultrahdr_app`（Ultra HDR 出力時のみ。`OUTPUT_MODE=srgb` では不要）
+
+Debian / Ubuntu:
+
+```sh
+sudo apt install darktable exiftool python3 python3-numpy python3-pil
+```
+
+Alpine Linux:
+
+```sh
+sudo apk add darktable exiftool python3 py3-numpy py3-pillow
+```
+
+### ultrahdr_app の用意
+
+libultrahdr v2.0.2 をソースからビルドして `PATH` の通った場所に置きます
+（Debian 系のビルド依存は `build-essential cmake ninja-build libjpeg62-turbo-dev`
+（Ubuntu では `libjpeg-turbo8-dev`）、Alpine は
+`build-base cmake ninja linux-headers libjpeg-turbo-dev libjpeg-turbo-static`）。
+
+```sh
+git clone --branch v2.0.2 --depth 1 https://github.com/google/libultrahdr.git
+cmake -S libultrahdr -B libultrahdr/build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_SHARED_LIBS=OFF \
+  -DUHDR_BUILD_EXAMPLES=ON \
+  -DUHDR_BUILD_TESTS=OFF \
+  -DUHDR_BUILD_BENCHMARK=OFF \
+  -DUHDR_BUILD_FUZZERS=OFF \
+  -DUHDR_ENABLE_HEIF=OFF \
+  -DUHDR_ENABLE_INSTALL=OFF \
+  -DUHDR_ENABLE_WERROR=OFF
+cmake --build libultrahdr/build --target ultrahdr_app --parallel
+sudo install -m 0755 libultrahdr/build/ultrahdr_app /usr/local/bin/
+```
+
+### 実行
+
+```sh
+./dt-ultrahdr.py input.ARW output.jpg
+# または shell 版
+./dt-ultrahdr.sh input.ARW output.jpg
+```
+
+環境変数はコマンドの前に付けるか、スクリプトの引数として渡せます。
+
+```sh
+OUTPUT_MODE=srgb MAX_DIM=2048 ./dt-ultrahdr.py input.ARW output_srgb.jpg
+./dt-ultrahdr.py EXPOSURE_EV=-0.7 DRO_STRENGTH=0.2 input.ARW output.jpg
+```
+
+`./dt-ultrahdr.py --help` で全オプションを確認できます。
+
+## 主な環境変数
+
+| 変数 | 既定値 | 説明 |
+| --- | --- | --- |
+| `OUTPUT_MODE` | `ultrahdr` | `ultrahdr`（Display P3 Ultra HDR）または `srgb`（SDR sRGB） |
+| `EXPOSURE_EV` | `auto` | 露出補正（段）。`auto` は RAW の撮影時露出補正を適用、数値で上書き |
+| `DRO_STRENGTH` | `0` | DRO 風ローカルトーン補正の強さ 0..1 |
+| `CONTRAST` | `1.0` | S カーブの強さ 0..2 |
+| `SATURATION` | `1.0` | 彩度係数 0..2 |
+| `LENS_PROFILE` | `auto` | `auto` / `none` / `embedded` / Lensfun レンズ名 |
+| `LENS_CAMERA` | 空 | レンズ名指定時のカメラ Model 上書き |
+| `HDR_MAX_NITS` | `1000` | ゲインマップの HDR 上限（nit） |
+| `MAX_DIM` | `0` | 出力長辺の最大ピクセル数（0 = 元サイズ） |
+| `JPEG_QUALITY` | `95` | ベース SDR JPEG の品質 |
+| `GAINMAP_QUALITY` | `95` | ゲインマップ JPEG の品質 |
+| `GAINMAP_SCALE` | `4` | ゲインマップの縮小率 |
+| `THREADS` | `nproc` | darktable のワーカースレッド数 |
+| `ULTRAHDR_APP` | 自動検索 | `ultrahdr_app` のパス |
+| `TMPDIR` | `/tmp` | 一時ファイル置き場（PFM が約 290 MB になるため、小さな tmpfs の場合は別ディスクを指定） |
+| `VERBOSE` | `0` | `1` で darktable / 処理ログを表示 |
+| `KEEP_TEMP` | `0` | `1` で一時ディレクトリを終了時に保持 |
+
+## GitHub Actions によるイメージビルド
+
+`.github/workflows/docker.yml` で以下のタイミングで `linux/amd64` と `linux/arm64` の
+イメージをビルドし、GHCR（`ghcr.io/<owner>/<repo>`）へ push します。
+
+- 毎週月曜 03:00 UTC（schedule）
+- 手動実行（workflow_dispatch）
+- `main` ブランチへの push と `v*` タグ
+
+初回は GHCR のパッケージが非公開になる場合があるため、必要に応じて GitHub の
+Packages 設定で公開に変更してください。
