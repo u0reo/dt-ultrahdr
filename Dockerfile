@@ -62,9 +62,18 @@ RUN apk add --no-cache \
 
 COPY --from=builder /out/ultrahdr_app /usr/local/bin/ultrahdr_app
 COPY dt-ultrahdr.py /usr/local/bin/dt-ultrahdr.py
-RUN chmod 0755 /usr/local/bin/dt-ultrahdr.py
+RUN chmod 0755 /usr/local/bin/dt-ultrahdr.py \
+    && addgroup -S -g 1000 dt \
+    && adduser -S -D -H -u 1000 -G dt -h /tmp -s /sbin/nologin dt \
+    && chmod 1777 /tmp
 
-WORKDIR /work
-# --user で実行した場合でも darktable が ~/.config を参照できるようにする
-ENV HOME=/tmp
+# 読み取り専用ルートファイルシステム + cap-drop=ALL で動かせるよう、
+# 書き込み先 (TMPDIR / HOME / カレントディレクトリ) は /tmp に集約する。
+# --read-only で実行する場合は /tmp に tmpfs またはボリュームをマウントすること。
+WORKDIR /tmp
+ENV HOME=/tmp \
+    TMPDIR=/tmp \
+    XDG_CACHE_HOME=/tmp/.cache \
+    XDG_CONFIG_HOME=/tmp/.config
+USER dt
 ENTRYPOINT ["/usr/local/bin/dt-ultrahdr.py"]

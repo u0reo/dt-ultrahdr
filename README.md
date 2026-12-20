@@ -22,25 +22,62 @@ GHCR に公開されるイメージを使うと、依存パッケージや `ultr
 docker pull ghcr.io/<owner>/dt-ultrahdr:latest
 
 docker run --rm \
+  --read-only \
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges \
+  --tmpfs /tmp:rw,nosuid,nodev,size=1g \
   -v "$PWD:$PWD" -w "$PWD" \
-  --user "$(id -u):$(id -g)" \
   ghcr.io/<owner>/dt-ultrahdr:latest \
   input.ARW output.jpg
 ```
 
+イメージの既定値:
+
+- 実行ユーザーは非 root（`dt`、uid/gid 1000）。`--user` 指定は不要です
+- `HOME` / `TMPDIR` / カレントディレクトリ（`WORKDIR`）はすべて `/tmp`
+- 一時ファイル（PFM・HDR raw など）は `/tmp` に書き込みます
+- ルートファイルシステムは読み取り専用で実行できます（`--read-only`）。
+  `--read-only` はイメージ側では強制できないため、実行時に指定してください
+- 権限は `--cap-drop=ALL` と `--security-opt=no-new-privileges` で実行できます
+
+注意点:
+
 - 入出力ファイルはホストのカレントディレクトリを同じパスでマウントしているため、
-  相対パスでも絶対パスでも指定できます。
-- `--user "$(id -u):$(id -g)"` を付けると出力ファイルが自分の所有権になります（省略時は root 所有）。
+  相対パスでも絶対パスでも指定できます。出力先のディレクトリは書き込み可能にしてください
+- `/tmp` は `--tmpfs` により RAM 上に置かれます。フル解像度 1 枚では一時ファイルが
+  ピーク約 700MB になるため、`size=1g` 程度を確保してください
+- メモリが少ない環境では、`--tmpfs /tmp:...` の代わりにディスク上のディレクトリを
+  マウントすると RAM を消費しません（ホストの uid が 1000 以外なら `--user "$(id -u):$(id -g)"` も指定）:
+
+  ```sh
+  mkdir -p "$PWD/.tmp"
+  docker run --rm --read-only --cap-drop=ALL \
+    --security-opt=no-new-privileges \
+    -v "$PWD/.tmp:/tmp" \
+    -v "$PWD:$PWD" -w "$PWD" \
+    ghcr.io/<owner>/dt-ultrahdr:latest \
+    input.ARW output.jpg
+  ```
+
+- 既定のコンテナ uid は 1000 です。ホストの uid と異なり出力ファイルの所有者を
+  合わせたい場合は `--user "$(id -u):$(id -g)"` を追加してください
+  （`HOME=/tmp` なので任意の uid でも動作します）
 - 環境変数は `-e` で渡します。
 
 ```sh
 # SDR sRGB JPEG を出力
-docker run --rm -v "$PWD:$PWD" -w "$PWD" \
+docker run --rm --read-only --cap-drop=ALL \
+  --security-opt=no-new-privileges \
+  --tmpfs /tmp:rw,nosuid,nodev,size=1g \
+  -v "$PWD:$PWD" -w "$PWD" \
   -e OUTPUT_MODE=srgb \
   ghcr.io/<owner>/dt-ultrahdr:latest input.ARW output_srgb.jpg
 
 # 露出補正・出力サイズを上書き
-docker run --rm -v "$PWD:$PWD" -w "$PWD" \
+docker run --rm --read-only --cap-drop=ALL \
+  --security-opt=no-new-privileges \
+  --tmpfs /tmp:rw,nosuid,nodev,size=1g \
+  -v "$PWD:$PWD" -w "$PWD" \
   -e EXPOSURE_EV=-0.7 -e MAX_DIM=2048 \
   ghcr.io/<owner>/dt-ultrahdr:latest input.ARW output_small.jpg
 ```
@@ -50,7 +87,10 @@ docker run --rm -v "$PWD:$PWD" -w "$PWD" \
 ```sh
 docker build -t dt-ultrahdr:latest .
 
-docker run --rm -v "$PWD:$PWD" -w "$PWD" --user "$(id -u):$(id -g)" \
+docker run --rm --read-only --cap-drop=ALL \
+  --security-opt=no-new-privileges \
+  --tmpfs /tmp:rw,nosuid,nodev,size=1g \
+  -v "$PWD:$PWD" -w "$PWD" \
   dt-ultrahdr:latest input.ARW output.jpg
 ```
 
