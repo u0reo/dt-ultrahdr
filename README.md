@@ -1,8 +1,9 @@
 # dt-ultrahdr
 
-Sony ARW などの RAW を **Ultra HDR JPEG**（Display P3 ベース画像 + ゲインマップ）または
-SDR **sRGB JPEG** に現像するスクリプトです。darktable-cli でシーンリニア現像し、
-numpy / Pillow でトーンマップ、libultrahdr の `ultrahdr_app` で Ultra HDR を生成します。
+Sony ARW などの RAW を **Ultra HDR JPEG**（Display P3 ベース画像 + ゲインマップ）、
+SDR **sRGB JPEG**、または HDR10 動画用の **PQ / BT.2020 16bit PNG** に現像するスクリプトです。
+darktable-cli でシーンリニア現像し、numpy / Pillow でトーンマップ、
+libultrahdr の `ultrahdr_app` で Ultra HDR を生成します。
 
 - ホワイトバランスは RAW の撮影時設定（as-shot）を使用
 - 露出補正は RAW の `ExposureCompensation` を自動適用（`EXPOSURE_EV=auto`）
@@ -21,18 +22,18 @@ numpy / Pillow でトーンマップ、libultrahdr の `ultrahdr_app` で Ultra 
 
 | 変数 | 既定値 | 説明 | docker-run.sh |
 | --- | --- | --- | :---: |
-| `OUTPUT_MODE` | `ultrahdr` | `ultrahdr`（Display P3 Ultra HDR）または `srgb`（SDR sRGB） | ○ |
+| `OUTPUT_MODE` | `ultrahdr` | `ultrahdr`（Display P3 Ultra HDR JPEG）、`srgb`（SDR sRGB JPEG）、または `hdr10`（HDR10 動画用 16bit PQ/BT.2020 PNG） | ○ |
 | `EXPOSURE_EV` | `auto` | 露出補正（段）。`auto` は RAW の撮影時露出補正を適用、数値で上書き | ○ |
 | `LOCAL_TONE_STRENGTH` | `0` | ローカルトーン補正（暗部を持ち上げ明部を抑える局所的な明暗補正）の強さ 0..1 | ○ |
 | `CONTRAST` | `1.0` | S カーブの強さ 0..2 | ○ |
 | `SATURATION` | `1.0` | 彩度係数 0..2 | ○ |
 | `LENS_PROFILE` | `auto` | `auto` / `none` / `embedded` / Lensfun レンズ名 | ○ |
 | `LENS_CAMERA` | 空 | レンズ名指定時のカメラ Model 上書き | ○ |
-| `HDR_MAX_NITS` | `auto` | Ultra HDR の HDR 上限（nit）。`auto` はゲインマップ解像度のブロック平均ピーク（最大 RGB）を 1000 nit 単位で切り上げて、さらに +1000 した値（下限 1000・上限 10000）、数値は 203..10000 で固定 | ○ |
+| `HDR_MAX_NITS` | `auto` | Ultra HDR の HDR 上限（nit）。`auto` はゲインマップ解像度のブロック平均ピーク（最大 RGB）を 1000 nit 単位で切り上げて、さらに +1000 した値（下限 1000・上限 10000）、数値は 203..10000 で固定。HDR10 では `auto` は PQ 上限の 10000 nit まで保持して実際のピーク nit を表示、数値はクリップ上限 | ○ |
 | `MAX_DIM` | `0` | 出力長辺の最大ピクセル数（0 = 元サイズ） | ○ |
-| `JPEG_QUALITY` | `95` | ベース SDR JPEG の品質 | ○ |
-| `GAINMAP_QUALITY` | `95` | ゲインマップ JPEG の品質 | ○ |
-| `GAINMAP_SCALE` | `4` | ゲインマップの縮小率 | ○ |
+| `JPEG_QUALITY` | `95` | ベース SDR JPEG の品質（Ultra HDR / sRGB 用） | ○ |
+| `GAINMAP_QUALITY` | `95` | ゲインマップ JPEG の品質（Ultra HDR 用） | ○ |
+| `GAINMAP_SCALE` | `4` | ゲインマップの縮小率（Ultra HDR 用） | ○ |
 | `THREADS` | `nproc` | darktable のワーカースレッド数 | ○ |
 | `ULTRAHDR_APP` | 自動検索 | `ultrahdr_app` のパス | ×（コンテナ内のバイナリを使用） |
 | `TMPDIR` | `/tmp` | 一時ファイル置き場（PFM が約 290 MB になるため、小さな tmpfs の場合は別ディスクを指定） | ×（`DT_DISK_TMP=1` で切替） |
@@ -54,6 +55,29 @@ numpy / Pillow でトーンマップ、libultrahdr の `ultrahdr_app` で Ultra 
 に合わせる場合の目安です。10000 は現行端末には過剰で、表示側でゲインマップが
 部分的にしか適用されずハイライトが控えめに見えることがあります。
 
+`OUTPUT_MODE=hdr10` では、`HDR_MAX_NITS=auto`（既定）は PQ 上限の 10000 nit まで
+クリップせずに保持し、書き出した画像の実効ピーク nit を結果に表示します。
+数値で固定すると、その値を HDR10 のクリップ上限にします（Ultra HDR の
+ターゲット表示ピーク計算は行いません）。
+
+## HDR10 連番フレーム出力
+
+`OUTPUT_MODE=hdr10` は、ffmpeg などで HDR10（H.265 Main 10）の MP4 を作るための
+連番 PNG を書き出します。sRGB / Ultra HDR の既定動作は変わりません。
+
+```sh
+OUTPUT_MODE=hdr10 ./dt-ultrahdr.py input.dng frame_0001.png
+```
+
+- 16bit RGB PNG、PQ（SMPTE ST 2084）、BT.2020、full range。`cICP` チャンク付き
+- 元 RAW の EXIF/GPS は付与しません。適用オプションは PNG の `Comment` (`tEXt`) に記録
+- JPG 用の `JPEG_QUALITY` や `GAINMAP_*` は使いません。`ultrahdr_app` も不要です
+- `HDR_MAX_NITS=auto` は 10000 nit 上限で保持し、実際のピーク nit を表示します。
+  出力を 1000 nit 級に抑えたい場合は `HDR_MAX_NITS=1000` を指定します
+
+ffmpeg での HDR10 動画化（30fps 固定、表示ペースは `-framerate` で調整）、
+Docker 版 ffmpeg のコマンドは [TIMELAPSE.md](TIMELAPSE.md) を参照してください。
+
 `docker-run.sh` 固有の環境変数:
 
 - `DT_IMAGE`: 使用する Docker イメージ
@@ -72,6 +96,9 @@ numpy / Pillow でトーンマップ、libultrahdr の `ultrahdr_app` で Ultra 
 
 # 現像オプションやラップされたスクリプト設定は環境変数で渡す
 OUTPUT_MODE=srgb MAX_DIM=2048 ./docker-run.sh input.ARW output.jpg
+
+# HDR10 動画用の連番 PNG を出力
+OUTPUT_MODE=hdr10 ./docker-run.sh input.dng frame_0001.png
 
 # RAM を節約して /tmp をディスク上に置く
 DT_DISK_TMP=1 ./docker-run.sh input.ARW output.jpg
@@ -191,7 +218,7 @@ docker buildx build \
 - darktable（`darktable-cli` を含むもの。4.2 以降 / 5.x で動作確認）
 - exiftool（Perl 版 `Image::ExifTool`）
 - Python 3 + numpy + Pillow
-- `ultrahdr_app`（Ultra HDR 出力時のみ。`OUTPUT_MODE=srgb` では不要）
+- `ultrahdr_app`（Ultra HDR 出力時のみ。`OUTPUT_MODE=srgb` / `hdr10` では不要）
 
 Debian / Ubuntu:
 
