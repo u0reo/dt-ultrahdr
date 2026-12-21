@@ -23,7 +23,7 @@ numpy / Pillow でトーンマップ、libultrahdr の `ultrahdr_app` で Ultra 
 | --- | --- | --- | :---: |
 | `OUTPUT_MODE` | `ultrahdr` | `ultrahdr`（Display P3 Ultra HDR）または `srgb`（SDR sRGB） | ○ |
 | `EXPOSURE_EV` | `auto` | 露出補正（段）。`auto` は RAW の撮影時露出補正を適用、数値で上書き | ○ |
-| `DRO_STRENGTH` | `0` | DRO 風ローカルトーン補正の強さ 0..1 | ○ |
+| `LOCAL_TONE_STRENGTH` | `0` | ローカルトーン補正（暗部を持ち上げ明部を抑える局所的な明暗補正）の強さ 0..1 | ○ |
 | `CONTRAST` | `1.0` | S カーブの強さ 0..2 | ○ |
 | `SATURATION` | `1.0` | 彩度係数 0..2 | ○ |
 | `LENS_PROFILE` | `auto` | `auto` / `none` / `embedded` / Lensfun レンズ名 | ○ |
@@ -240,7 +240,7 @@ sudo install -m 0755 libultrahdr/build/ultrahdr_app /usr/local/bin/
 
 ```sh
 OUTPUT_MODE=srgb MAX_DIM=2048 ./dt-ultrahdr.py input.ARW output_srgb.jpg
-./dt-ultrahdr.py EXPOSURE_EV=-0.7 DRO_STRENGTH=0.2 input.ARW output.jpg
+./dt-ultrahdr.py EXPOSURE_EV=-0.7 LOCAL_TONE_STRENGTH=0.2 input.ARW output.jpg
 ```
 
 `./dt-ultrahdr.py --help` で全オプションを確認できます。

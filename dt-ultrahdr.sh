@@ -4,7 +4,7 @@
 # 処理の流れ:
 #   darktable-cli (最小構成のシーンリニア現像、Lensfun または内蔵補正、
 #                  リニア Display P3 の PFM を出力)
-#   -> 埋め込み Python/numpy: 露出補正、DRO 風ローカルトーン補正、
+#   -> 埋め込み Python/numpy: 露出補正、ローカルトーン補正、
 #      SDR 用の有理関数ハイライトショルダー、PQ RGBA1010102 の HDR raw、
 #      SDR ベース JPEG を生成
 #   -> libultrahdr の ultrahdr_app (JPEG + ゲインマップ + ISO 21496-1 / hdrgm)
@@ -63,8 +63,9 @@ usage() {
                          (撮影時の露出補正) を exiftool で読み取って適用する。
                          数値を明示すると上書き。例: -1, 0.7, +2
                          exiftool がない場合は auto -> 0 にフォールバック。
-  DRO_STRENGTH=0         DRO 風ローカルトーン補正の強さ 0..1
-                         (0 = オフ推奨。既存の実装はローカル平均で正規化するため、
+  LOCAL_TONE_STRENGTH=0  ローカルトーン補正の強さ 0..1
+                         (局所的な明暗補正。暗部を持ち上げ明部を抑える。
+                          0 = オフ推奨。既存の実装はローカル平均で正規化するため、
                           強すぎると空のグラデーションや全局コントラストが潰れる。
                           必要なら 0.1〜0.2 程度に留める)
   CONTRAST=1.0           18% グレーを軸にした S カーブの強さ 0..2
@@ -108,7 +109,7 @@ usage() {
 
 例:
   ./dt-ultrahdr.sh photo.arw photo.uhdr.jpg
-  EXPOSURE_EV=-0.7 DRO_STRENGTH=0.7 ./dt-ultrahdr.sh photo.arw out.jpg
+  EXPOSURE_EV=-0.7 LOCAL_TONE_STRENGTH=0.2 ./dt-ultrahdr.sh photo.arw out.jpg
   OUTPUT_MODE=srgb ./dt-ultrahdr.sh photo.arw photo_instagram.jpg
   LENS_PROFILE=none ./dt-ultrahdr.sh photo.arw out.jpg
   LENS_PROFILE=embedded ./dt-ultrahdr.sh sigma14.arw out.jpg
@@ -168,7 +169,7 @@ OUTPUT=$2
 
 # ------------------------------------------------------------ 環境変数
 EXPOSURE_EV=${EXPOSURE_EV:-auto}
-DRO_STRENGTH=${DRO_STRENGTH:-0}
+LOCAL_TONE_STRENGTH=${LOCAL_TONE_STRENGTH:-0}
 CONTRAST=${CONTRAST:-1.0}
 SATURATION=${SATURATION:-1.0}
 LENS_PROFILE=${LENS_PROFILE:-auto}
@@ -210,7 +211,7 @@ if [ "$EXPOSURE_EV" = "auto" ]; then
 fi
 
 validate_range EXPOSURE_EV "$EXPOSURE_EV" -10 10
-validate_range DRO_STRENGTH "$DRO_STRENGTH" 0 1
+validate_range LOCAL_TONE_STRENGTH "$LOCAL_TONE_STRENGTH" 0 1
 validate_range CONTRAST "$CONTRAST" 0 2
 validate_range SATURATION "$SATURATION" 0 2
 validate_range HDR_MAX_NITS "$HDR_MAX_NITS" 203 10000
@@ -614,8 +615,8 @@ else
 fi
 
 if [ "$VERBOSE" = "1" ]; then
-  printf '%s: トーンマップ (EV=%s, DRO=%s, コントラスト=%s, 彩度=%s, 出力=%s)\n' \
-    "$PROG" "$EXPOSURE_EV" "$DRO_STRENGTH" "$CONTRAST" "$SATURATION" "$OUTPUT_MODE" >&2
+  printf '%s: トーンマップ (EV=%s, ローカルトーン=%s, コントラスト=%s, 彩度=%s, 出力=%s)\n' \
+    "$PROG" "$EXPOSURE_EV" "$LOCAL_TONE_STRENGTH" "$CONTRAST" "$SATURATION" "$OUTPUT_MODE" >&2
 fi
 
 if ! python3 - \
@@ -625,7 +626,7 @@ if ! python3 - \
   --out-hdr "$TMP/hdr.raw" \
   --mode "$OUTPUT_MODE" \
   --ev "$EXPOSURE_EV" \
-  --dro "$DRO_STRENGTH" \
+  --local-tone "$LOCAL_TONE_STRENGTH" \
   --contrast "$CONTRAST" \
   --saturation "$SATURATION" \
   --hdr-max "$HDR_MAX_NITS" \
@@ -855,7 +856,7 @@ def get_crop_rect(input_path, W, H, verbose=False):
     return x, y, w, h
 
 
-def build_params_comment(output_mode, ev, dro, contrast, saturation,
+def build_params_comment(output_mode, ev, local_tone, contrast, saturation,
                          lens_profile, lens_camera, hdr_max_nits, max_dim,
                          jpeg_quality, gainmap_quality, gainmap_scale):
     """出力 JPEG の EXIF UserComment に記録する適用オプション (key=value,...)。"""
@@ -864,7 +865,7 @@ def build_params_comment(output_mode, ev, dro, contrast, saturation,
         ('format', 1),
         ('output_mode', output_mode),
         ('exposure_ev', float(ev)),
-        ('dro_strength', float(dro)),
+        ('local_tone_strength', float(local_tone)),
         ('contrast', float(contrast)),
         ('saturation', float(saturation)),
         ('lens_profile', lens_profile),
@@ -889,7 +890,7 @@ def process(args):
             % (FW, FH, CW, CH, cx, cy))
 
         # 露出は Python 側でシーンリニア値に 2^EV を掛けて適用する。
-        # DRO の基準は 18% グレーの log2 (pivot) で、露出補正後の値に対して働く。
+        # ローカルトーン補正の基準は 18% グレーの log2 (pivot) で、露出補正後の値に対して働く。
         ev_scale = np.float32(2.0 ** args.ev)
         pivot = np.float32(math.log2(0.18))
         eps = np.float32(1e-4)
@@ -898,10 +899,11 @@ def process(args):
         luma_g = np.float32(0.69173852)
         luma_b = np.float32(0.07928691)
 
-        # パス1: DRO が有効なときだけ、低解像度のローカル log 輝度ベースを作る。
-        # DRO_STRENGTH=0 (既定) では不要な約 2 x 96 MB の確保を避ける。
+        # パス1: ローカルトーン補正が有効なときだけ、低解像度のローカル log
+        # 輝度ベースを作る。LOCAL_TONE_STRENGTH=0 (既定) では不要な
+        # 約 2 x 96 MB の確保を避ける。
         base = None
-        if args.dro > 0.0:
+        if args.local_tone > 0.0:
             log_y = np.empty((FH, FW), dtype=np.float32)
             for y0 in range(0, FH, chunk_rows):
                 y1 = min(FH, y0 + chunk_rows)
@@ -923,15 +925,14 @@ def process(args):
             small = blur_lowres(small, 10.0)
             base = resize_f32(small, (FW, FH), BICUBIC)
             del small
-            log(verbose, 'DRO ローカルベース: %dx%d -> %dx%d, sigma=10, 係数=%.3f' % (
-                FW, FH, w2, h2, args.dro * 0.70))
+            log(verbose, 'ローカルトーン基準: %dx%d -> %dx%d, sigma=10, 係数=%.3f' % (
+                FW, FH, w2, h2, args.local_tone * 0.70))
 
-        # ローカル平均との差に応じてゲインを掛ける (DRO の近似)。
-        # 明るい場所は抑え、暗い場所は持ち上げるが、変化量は DRO の強さで制限。
-        dro = np.float32(args.dro)
-        dro_coeff = np.float32(args.dro * 0.70)
-        dro_lo = np.float32(-1.0 * args.dro)
-        dro_hi = np.float32(1.5 * args.dro)
+        # ローカル平均との差に応じてゲインを掛ける (ローカルトーン補正)。
+        # 明るい場所は抑え、暗い場所は持ち上げるが、変化量は補正の強さで制限。
+        tone_coeff = np.float32(args.local_tone * 0.70)
+        tone_lo = np.float32(-1.0 * args.local_tone)
+        tone_hi = np.float32(1.5 * args.local_tone)
         sdr_knee = np.float32(0.70)
         hdr_max = np.float32(args.hdr_max)
         sdr_white_nits = np.float32(203.0)
@@ -948,15 +949,15 @@ def process(args):
                     X *= ev_scale
                 np.maximum(X, np.float32(0.0), out=X)
 
-                if args.dro > 0.0:
-                    delta = (pivot - base[py0:py1, cx:cx + CW]) * dro_coeff
-                    np.clip(delta, dro_lo, dro_hi, out=delta)
+                if args.local_tone > 0.0:
+                    delta = (pivot - base[py0:py1, cx:cx + CW]) * tone_coeff
+                    np.clip(delta, tone_lo, tone_hi, out=delta)
                     gain = np.exp2(delta)
                     X *= gain[..., None]
                     del delta, gain
 
                 # ---- 彩度: リニア P3 の明度を保って色差を拡大/縮小する。
-                # DRO やフィルムライクな S カーブは彩度を下げる方向に働くため、
+                # ローカルトーン補正やフィルムライクな S カーブは彩度を下げる方向に働くため、
                 # 必要に応じてここで補う (既定 1.0 = 補正なし)。
                 if args.saturation != 1.0:
                     y = (luma_r * X[..., 0] + luma_g * X[..., 1]
@@ -1071,7 +1072,7 @@ def main():
     ap.add_argument('--out-hdr', required=True)
     ap.add_argument('--mode', choices=('ultrahdr', 'srgb'), required=True)
     ap.add_argument('--ev', type=float, required=True)
-    ap.add_argument('--dro', type=float, required=True)
+    ap.add_argument('--local-tone', type=float, required=True)
     ap.add_argument('--contrast', type=float, required=True)
     ap.add_argument('--saturation', type=float, required=True)
     ap.add_argument('--hdr-max', type=float, required=True)
@@ -1089,7 +1090,7 @@ def main():
     try:
         process(args)
         comment = build_params_comment(
-            args.mode, args.ev, args.dro, args.contrast, args.saturation,
+            args.mode, args.ev, args.local_tone, args.contrast, args.saturation,
             args.lens_profile, args.lens_camera, args.hdr_max, args.max_dim,
             args.quality, args.gainmap_quality, args.gainmap_scale)
         with open(args.comment_out, 'w', encoding='utf-8') as f:
@@ -1212,9 +1213,9 @@ copy_exif "$INPUT" "$FINAL_TMP" "$W" "$H"
 mv -f "$FINAL_TMP" "$OUTPUT" || die "最終画像を $OUTPUT へ移動できませんでした"
 
 if [ "$OUTPUT_MODE" = "ultrahdr" ]; then
-  printf '%s を書き出しました (%sx%s, Ultra HDR JPEG, Display P3, EV=%s, DRO=%s, コントラスト=%s, 彩度=%s, レンズ=%s)\n' \
-    "$OUTPUT" "$W" "$H" "$EXPOSURE_EV" "$DRO_STRENGTH" "$CONTRAST" "$SATURATION" "$LENS_PROFILE"
+  printf '%s を書き出しました (%sx%s, Ultra HDR JPEG, Display P3, EV=%s, ローカルトーン=%s, コントラスト=%s, 彩度=%s, レンズ=%s)\n' \
+    "$OUTPUT" "$W" "$H" "$EXPOSURE_EV" "$LOCAL_TONE_STRENGTH" "$CONTRAST" "$SATURATION" "$LENS_PROFILE"
 else
-  printf '%s を書き出しました (%sx%s, sRGB SDR JPEG, EV=%s, DRO=%s, コントラスト=%s, 彩度=%s, レンズ=%s)\n' \
-    "$OUTPUT" "$W" "$H" "$EXPOSURE_EV" "$DRO_STRENGTH" "$CONTRAST" "$SATURATION" "$LENS_PROFILE"
+  printf '%s を書き出しました (%sx%s, sRGB SDR JPEG, EV=%s, ローカルトーン=%s, コントラスト=%s, 彩度=%s, レンズ=%s)\n' \
+    "$OUTPUT" "$W" "$H" "$EXPOSURE_EV" "$LOCAL_TONE_STRENGTH" "$CONTRAST" "$SATURATION" "$LENS_PROFILE"
 fi

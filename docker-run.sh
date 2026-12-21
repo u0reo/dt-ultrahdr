@@ -11,7 +11,7 @@
 ##   DT_IMAGE           使用する Docker イメージ
 ##                      (既定: ローカルの dt-ultrahdr、なければ ureo/dt-ultrahdr)
 ##   DT_DISK_TMP=1      /tmp を tmpfs ではなくディスク上の一時ディレクトリで使う
-##   OUTPUT_MODE, EXPOSURE_EV, DRO_STRENGTH, CONTRAST, SATURATION,
+##   OUTPUT_MODE, EXPOSURE_EV, LOCAL_TONE_STRENGTH, CONTRAST, SATURATION,
 ##   LENS_PROFILE, LENS_CAMERA, HDR_MAX_NITS, MAX_DIM, JPEG_QUALITY,
 ##   GAINMAP_QUALITY, GAINMAP_SCALE, THREADS, VERBOSE
 ##                      設定するとコンテナへ -e で渡す
@@ -122,7 +122,7 @@ set -- "$@" -w "$out_dir"
 # ホスト環境から既知の現像オプションをコンテナへ引き継ぐ
 # 変数名ごとにホスト側の値を確認し、設定済みの場合だけ -e に渡す
 for var in \
-  OUTPUT_MODE EXPOSURE_EV DRO_STRENGTH CONTRAST SATURATION \
+  OUTPUT_MODE EXPOSURE_EV LOCAL_TONE_STRENGTH CONTRAST SATURATION \
   LENS_PROFILE LENS_CAMERA HDR_MAX_NITS MAX_DIM \
   JPEG_QUALITY GAINMAP_QUALITY GAINMAP_SCALE THREADS VERBOSE
 do
