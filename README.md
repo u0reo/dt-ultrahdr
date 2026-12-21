@@ -104,11 +104,11 @@ OUTPUT_MODE=hdr10 ./docker-run.sh input.dng frame_0001.png
 DT_DISK_TMP=1 ./docker-run.sh input.ARW output.jpg
 
 # イメージを明示
-DT_IMAGE=ureo/dt-ultrahdr ./docker-run.sh input.ARW output.jpg
+DT_IMAGE=ghcr.io/u0reo/dt-ultrahdr ./docker-run.sh input.ARW output.jpg
 ```
 
-- ローカルに `dt-ultrahdr` があればそれを、無ければ Docker Hub の
-  `ureo/dt-ultrahdr` を使います（`DT_IMAGE` で上書き可能）。
+- ローカルに `dt-ultrahdr` があればそれを、無ければ GHCR の
+  `ghcr.io/u0reo/dt-ultrahdr` を使います（`DT_IMAGE` で上書き可能）。
 - 既定の `/tmp` は tmpfs（`size=1g`）。`DT_DISK_TMP=1` では `/var/tmp` に作った一時ディレクトリを
   `/tmp` にマウントし、終了時に削除します。
 - 引数が足りない場合はスクリプト内の `##` コメントから使い方を表示します。

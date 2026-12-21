@@ -9,7 +9,7 @@
 ##   ./docker-run.sh 入力.ARW 出力.jpg
 ## 環境変数:
 ##   DT_IMAGE           使用する Docker イメージ
-##                      (既定: ローカルの dt-ultrahdr、なければ ureo/dt-ultrahdr)
+##                      (既定: ローカルの dt-ultrahdr、なければ ghcr.io/u0reo/dt-ultrahdr)
 ##   DT_DISK_TMP=1      /tmp を tmpfs ではなくディスク上の一時ディレクトリで使う
 ##   OUTPUT_MODE, EXPOSURE_EV, LOCAL_TONE_STRENGTH, CONTRAST, SATURATION,
 ##   LENS_PROFILE, LENS_CAMERA, HDR_MAX_NITS, MAX_DIM, JPEG_QUALITY,
@@ -20,7 +20,7 @@
 ##   OUTPUT_MODE=srgb MAX_DIM=2048 ./docker-run.sh photo.arw out.jpg
 ##   OUTPUT_MODE=hdr10 ./docker-run.sh photo.dng frame_0001.png
 ##   DT_DISK_TMP=1 ./docker-run.sh photo.arw out.jpg
-##   DT_IMAGE=ureo/dt-ultrahdr ./docker-run.sh photo.arw out.jpg
+##   DT_IMAGE=ghcr.io/u0reo/dt-ultrahdr ./docker-run.sh photo.arw out.jpg
 
 PROG=$(basename "$0")
 die() {
@@ -68,7 +68,7 @@ if [ -z "$IMAGE" ]; then
   if docker image inspect dt-ultrahdr >/dev/null 2>&1; then
     IMAGE=dt-ultrahdr
   else
-    IMAGE=ureo/dt-ultrahdr
+    IMAGE=ghcr.io/u0reo/dt-ultrahdr
   fi
 fi
 
