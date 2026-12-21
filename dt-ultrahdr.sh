@@ -60,7 +60,8 @@ usage() {
 (向き補正済みのため Orientation=1、画像サイズは出力に合わせて更新。
  Sony IDC の ARW 編集履歴は含めません)。
 適用した現像オプションは EXIF UserComment に key=value,key=value,... 形式で記録します
-(tool=dt-ultrahdr で始まる文字列)。
+(tool=dt-ultrahdr で始まる文字列。lens_applied には実際に使われたレンズ補正
+ 方式 none / embedded / lensfun を記録。判定できない場合は unknown)。
 
 トーン/出力の環境変数:
   EXPOSURE_EV=auto       露出補正 (段)。auto は RAW の ExposureCompensation
@@ -671,6 +672,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 import zlib
 
 import numpy as np
@@ -972,9 +974,316 @@ def get_crop_rect(input_path, W, H, verbose=False):
     return x, y, w, h
 
 
+def _lensfun_split_words(text):
+    """Lensfun の lfFuzzyStrCmp::Split 相当の単語分割。"""
+    words = []
+    if not text:
+        return words
+    s = str(text)
+    n = len(s)
+    i = 0
+
+    def is_punct(ch):
+        return ord(ch) < 128 and not ch.isalnum() and not ch.isspace()
+
+    while i < n:
+        while i < n and s[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        start = i
+        c = s[i]
+        i += 1
+        strip_suffix = 0
+        if c.isdigit():
+            while i < n and (s[i].isdigit() or s[i] == "."):
+                i += 1
+            if i - start >= 2 and s[i - 2:i] == ".0":
+                strip_suffix = 2
+        elif is_punct(c):
+            while i < n and is_punct(s[i]):
+                i += 1
+        else:
+            while (i < n and not s[i].isspace() and not s[i].isdigit()
+                   and not is_punct(s[i])):
+                i += 1
+        word = s[start:i]
+        if strip_suffix:
+            word = word[:-strip_suffix]
+        if (len(word) == 1 and (is_punct(word) or word.lower() == "f")
+                and word not in ("*", "+")):
+            continue
+        words.append(word.casefold())
+    words.sort()
+    return words
+
+
+def _lensfun_fuzzy_match(pattern, candidate):
+    """Lensfun の strict な単語一致 (lfFuzzyStrCmp) を近似する。"""
+    pw = _lensfun_split_words(pattern)
+    if not pw:
+        return False
+    mw = _lensfun_split_words(candidate)
+    if not mw:
+        return False
+    j = 0
+    for p in pw:
+        while j < len(mw) and mw[j] < p:
+            j += 1
+        if j >= len(mw) or mw[j] != p:
+            return False
+        j += 1
+    return True
+
+
+def _lensfun_data_dirs():
+    dirs = []
+    for path in (
+        "/usr/share/lensfun/version_1",
+        "/usr/local/share/lensfun/version_1",
+        os.path.expanduser("~/.local/share/lensfun/version_1"),
+        os.path.expanduser("~/.local/share/lensfun/updates/version_1"),
+        "/var/lib/lensfun-updates/version_1",
+    ):
+        if os.path.isdir(path) and path not in dirs:
+            dirs.append(path)
+    return dirs
+
+
+def _lensfun_has_profile(maker, model, lens_model):
+    """darktable の Lensfun フォールバックで補正が適用されるか近似判定する。"""
+    dirs = _lensfun_data_dirs()
+    if not dirs:
+        return False
+    cameras = []
+    lenses = []
+    mounts = {}
+    for d in dirs:
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for name in names:
+            if not name.endswith(".xml"):
+                continue
+            try:
+                root = ET.parse(os.path.join(d, name)).getroot()
+            except (OSError, ET.ParseError):
+                continue
+            for m in root.findall("mount"):
+                mname = (m.findtext("name") or "").strip()
+                if not mname:
+                    continue
+                compats = [(c.text or "").strip()
+                           for c in m.findall("compat") if c.text]
+                mounts.setdefault(mname, []).extend(compats)
+            for cam in root.findall("camera"):
+                makers = [(x.text or "").strip()
+                          for x in cam.findall("maker") if x.text]
+                models = [(x.text or "").strip()
+                          for x in cam.findall("model") if x.text]
+                mount = (cam.findtext("mount") or "").strip()
+                cameras.append((makers, models, mount))
+            for lens in root.findall("lens"):
+                models = [(x.text or "").strip()
+                          for x in lens.findall("model") if x.text]
+                lmounts = [(x.text or "").strip()
+                           for x in lens.findall("mount") if x.text]
+                lenses.append((models, lmounts))
+
+    maker = (maker or "").strip()
+    model = (model or "").strip()
+    lens_model = (lens_model or "").strip()
+    # darktable の _lens_sanitize と同じく " or " と " (" 以降を落とす。
+    cut = None
+    for sep in (" or ", " ("):
+        pos = lens_model.find(sep)
+        if pos > 0 and (cut is None or pos < cut):
+            cut = pos
+    if cut is not None:
+        lens_model = lens_model[:cut]
+
+    camera = None
+    if maker or model:
+        for cam_makers, cam_models, cam_mount in cameras:
+            if maker and not any(_lensfun_fuzzy_match(maker, x)
+                                 for x in cam_makers):
+                continue
+            if model and not any(_lensfun_fuzzy_match(model, x)
+                                 for x in cam_models):
+                continue
+            camera = (cam_mount,)
+            break
+
+    def mount_compatible(cam_mount, lmounts):
+        if not lmounts:
+            return True
+        if not cam_mount:
+            return True
+        allowed = {cam_mount}
+        allowed.update(mounts.get(cam_mount, []))
+        return any(m in allowed for m in lmounts)
+
+    def find_lens(pattern):
+        for lens_models, lmounts in lenses:
+            if not any(_lensfun_fuzzy_match(pattern, x)
+                       for x in lens_models):
+                continue
+            if camera is not None and not mount_compatible(camera[0], lmounts):
+                continue
+            return True
+        return False
+
+    if lens_model:
+        if find_lens(lens_model):
+            return True
+        # 固定レンズカメラは Lensfun 検索でレンズ名が空の場合がある。
+        if camera is not None and camera[0][:1].islower():
+            return any(mount_compatible(camera[0], lmounts)
+                       for _, lmounts in lenses)
+        return False
+    if camera is not None and camera[0][:1].islower():
+        return any(mount_compatible(camera[0], lmounts)
+                   for _, lmounts in lenses)
+    return False
+
+
+def _exiftool_lens_info(input_path, exiftool):
+    tags = [
+        "Make", "Model", "LensModel", "FocalLength",
+        "DistortionCorrParams", "ChromaticAberrationCorrParams",
+        "VignettingCorrParams",
+        "GeometricDistortionParams", "ChromaticAberrationParams",
+        "VignettingParams",
+    ]
+    cmd = [exiftool, "-j", "-G1", "-s", "-n"]
+    cmd += ["-" + t for t in tags] + [input_path]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        return None
+    try:
+        data = json.loads(res.stdout)
+        obj = data[0]
+    except (ValueError, IndexError, TypeError):
+        return None
+    info = {}
+    for key, value in obj.items():
+        tag = key.split(":", 1)[-1]
+        info.setdefault(tag, []).append(value)
+    return info
+
+
+def _exiftool_scalar(info, tag):
+    for value in info.get(tag, []):
+        if isinstance(value, (str, int, float)):
+            return str(value)
+        if isinstance(value, list) and value:
+            return str(value[0])
+    return ""
+
+
+def _exiftool_ints(value):
+    if isinstance(value, list):
+        try:
+            return [int(x) for x in value]
+        except (TypeError, ValueError):
+            return []
+    if isinstance(value, (int, float)):
+        return [int(value)]
+    if isinstance(value, str):
+        try:
+            return [int(float(x)) for x in value.replace(",", " ").split()]
+        except ValueError:
+            return []
+    return []
+
+
+def _has_embedded_lens_correction(input_path, exiftool, info):
+    """darktable が内蔵補正メタデータを利用可能と判定するか確認する。"""
+    # DNG OpcodeList3 の WarpRectilinear (1) / FixVignetteRadial (3)
+    try:
+        res = subprocess.run(
+            [exiftool, "-b", "-OpcodeList3", input_path],
+            capture_output=True)
+        raw = res.stdout
+        raw_ok = res.returncode == 0
+    except OSError:
+        raw = b""
+        raw_ok = False
+    if raw_ok and raw:
+        if b"WarpRectilinear" in raw or b"FixVignetteRadial" in raw:
+            return "dng"
+        if len(raw) >= 4:
+            count = struct.unpack_from(">I", raw, 0)[0]
+            off = 4
+            for _ in range(min(count, 4096)):
+                if off + 16 > len(raw):
+                    break
+                opcode, _unused, _flags, psize = struct.unpack_from(
+                    ">IIII", raw, off)
+                if opcode in (1, 3):
+                    return "dng"
+                off += 16 + psize
+
+    # Sony の内蔵補正パラメータ
+    dvals = [_exiftool_ints(v) for v in info.get("DistortionCorrParams", [])]
+    cvals = [_exiftool_ints(v)
+             for v in info.get("ChromaticAberrationCorrParams", [])]
+    vvals = [_exiftool_ints(v) for v in info.get("VignettingCorrParams", [])]
+    for d in dvals:
+        for c in cvals:
+            for v in vvals:
+                if d and c and v:
+                    nc = d[0]
+                    if 0 <= nc <= 16 and 2 * nc == c[0] and nc == v[0]:
+                        return "sony"
+
+    # Fujifilm の内蔵補正パラメータ
+    dvals = [_exiftool_ints(v)
+             for v in info.get("GeometricDistortionParams", [])]
+    cvals = [_exiftool_ints(v)
+             for v in info.get("ChromaticAberrationParams", [])]
+    vvals = [_exiftool_ints(v) for v in info.get("VignettingParams", [])]
+    for d in dvals:
+        for c in cvals:
+            for v in vvals:
+                if ((len(d), len(c), len(v)) in ((19, 29, 19), (23, 31, 23))):
+                    return "fuji"
+    return None
+
+
+def detect_lens_application(input_path, lens_profile, lens_camera=""):
+    """darktable の lens モジュールで実際に使われる補正方式を推定する。
+
+    戻り値は "none" / "embedded" / "lensfun" / "unknown"。
+    """
+    if lens_profile == "none":
+        return "none"
+    exiftool = shutil.which("exiftool")
+    if not exiftool:
+        return "unknown"
+    info = _exiftool_lens_info(input_path, exiftool)
+    if info is None:
+        return "unknown"
+    if lens_profile in ("auto", "embedded"):
+        if _has_embedded_lens_correction(input_path, exiftool, info):
+            return "embedded"
+        maker = _exiftool_scalar(info, "Make")
+        model = _exiftool_scalar(info, "Model")
+        lens_model = _exiftool_scalar(info, "LensModel")
+    else:
+        maker = _exiftool_scalar(info, "Make")
+        model = lens_camera or _exiftool_scalar(info, "Model")
+        lens_model = lens_profile
+    if _lensfun_has_profile(maker, model, lens_model):
+        return "lensfun"
+    return "none"
+
+
 def build_params_comment(output_mode, ev, local_tone, contrast, saturation,
-                         lens_profile, lens_camera, hdr_max_nits, max_dim,
-                         jpeg_quality, gainmap_quality, gainmap_scale,
+                         lens_profile, lens_camera, lens_applied,
+                         hdr_max_nits, max_dim, jpeg_quality,
+                         gainmap_quality, gainmap_scale,
                          hdr_auto=False, hdr_effective_nits=None):
     """出力 JPEG/PNG に記録する適用オプション (key=value,...)。"""
     hdr_params = [('hdr_max_nits', 'auto' if hdr_auto else float(hdr_max_nits))]
@@ -990,6 +1299,7 @@ def build_params_comment(output_mode, ev, local_tone, contrast, saturation,
         ('saturation', float(saturation)),
         ('lens_profile', lens_profile),
         ('lens_camera', lens_camera),
+        ('lens_applied', lens_applied),
         *hdr_params,
         ('max_dim', int(max_dim)),
         ('jpeg_quality', int(jpeg_quality)),
@@ -1286,11 +1596,15 @@ def main():
     ap.add_argument('--verbose', type=int, default=0)
     args = ap.parse_args()
     try:
+        lens_applied = detect_lens_application(
+            args.input_path, args.lens_profile, args.lens_camera)
+        log(args.verbose, 'レンズ補正: 指定=%s, 適用=%s'
+            % (args.lens_profile, lens_applied))
         if args.mode == 'hdr10':
             args.comment = build_params_comment(
                 args.mode, args.ev, args.local_tone, args.contrast,
                 args.saturation, args.lens_profile, args.lens_camera,
-                args.hdr_max, args.max_dim, args.quality,
+                lens_applied, args.hdr_max, args.max_dim, args.quality,
                 args.gainmap_quality, args.gainmap_scale,
                 hdr_auto=bool(args.hdr_auto), hdr_effective_nits=None)
         else:
@@ -1306,9 +1620,9 @@ def main():
                 hdr_effective_nits = args.hdr_max
         comment = build_params_comment(
             args.mode, args.ev, args.local_tone, args.contrast, args.saturation,
-            args.lens_profile, args.lens_camera, args.hdr_max, args.max_dim,
-            args.quality, args.gainmap_quality, args.gainmap_scale,
-            hdr_auto=bool(args.hdr_auto),
+            args.lens_profile, args.lens_camera, lens_applied,
+            args.hdr_max, args.max_dim, args.quality, args.gainmap_quality,
+            args.gainmap_scale, hdr_auto=bool(args.hdr_auto),
             hdr_effective_nits=hdr_effective_nits)
         with open(args.dims, 'w') as f:
             f.write('%d %d\n' % (CW, CH))

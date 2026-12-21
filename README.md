@@ -12,6 +12,7 @@ libultrahdr の `ultrahdr_app` で Ultra HDR を生成します。
 - 元 RAW の標準 EXIF・GPS・Sony メーカーノートを出力 JPEG に引き継ぐ
   （向き補正済みのため `Orientation=1`、画像サイズ更新、Sony IDC の ARW 編集履歴は除外）
 - 適用オプションは EXIF `UserComment` に `key=value,key=value,...` 形式で記録
+  （`lens_applied` に実際に使われたレンズ補正方式 `none` / `embedded` / `lensfun` を記録）
 - ベース JPEG は 4:2:2・品質 95（`JPEG_QUALITY=95`）、ゲインマップは 1/4 スケール・品質 95
 
 ## 主な環境変数
@@ -59,6 +60,18 @@ libultrahdr の `ultrahdr_app` で Ultra HDR を生成します。
 クリップせずに保持し、書き出した画像の実効ピーク nit を結果に表示します。
 数値で固定すると、その値を HDR10 のクリップ上限にします（Ultra HDR の
 ターゲット表示ピーク計算は行いません）。
+
+### レンズ補正の適用結果 (`lens_applied`)
+
+UserComment（HDR10 PNG では Comment）の `lens_applied` に、指定した
+`LENS_PROFILE` ではなく darktable が実際に使う補正方式を記録します。
+
+- `none`: 補正なし（`LENS_PROFILE=none`、内蔵メタデータなしで Lensfun にも一致なし）
+- `embedded`: RAW 内蔵の補正メタデータを使用
+- `lensfun`: Lensfun データベースのプロファイルを使用
+- `unknown`: exiftool がないなどで判定できない
+
+`VERBOSE=1` では `レンズ補正: 指定=auto, 適用=none` のようにログにも表示します。
 
 ## HDR10 連番フレーム出力
 
