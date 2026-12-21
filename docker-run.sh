@@ -12,6 +12,7 @@
 ##                      (既定: ローカルの dt-ultrahdr、なければ ghcr.io/u0reo/dt-ultrahdr)
 ##   DT_DISK_TMP=1      /tmp を tmpfs ではなくディスク上の一時ディレクトリで使う
 ##   OUTPUT_MODE, EXPOSURE_EV, LOCAL_TONE_STRENGTH, CONTRAST, SATURATION,
+##   SHADOWS, HIGHLIGHTS, WHITES, BLACKS, CLARITY, DEHAZE,
 ##   LENS_PROFILE, LENS_CAMERA, HDR_MAX_NITS, MAX_DIM, JPEG_QUALITY,
 ##   GAINMAP_QUALITY, GAINMAP_SCALE, THREADS, VERBOSE
 ##                      設定するとコンテナへ -e で渡す
@@ -124,6 +125,7 @@ set -- "$@" -w "$out_dir"
 # 変数名ごとにホスト側の値を確認し、設定済みの場合だけ -e に渡す
 for var in \
   OUTPUT_MODE EXPOSURE_EV LOCAL_TONE_STRENGTH CONTRAST SATURATION \
+  SHADOWS HIGHLIGHTS WHITES BLACKS CLARITY DEHAZE \
   LENS_PROFILE LENS_CAMERA HDR_MAX_NITS MAX_DIM \
   JPEG_QUALITY GAINMAP_QUALITY GAINMAP_SCALE THREADS VERBOSE
 do

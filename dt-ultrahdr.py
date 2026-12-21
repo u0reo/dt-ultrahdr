@@ -355,6 +355,16 @@ def usage() -> str:
                           2 = 強め)。影を沈め、ハイライトを伸ばす。
   SATURATION=1.0         彩度係数 0..2 (リニア RGB の彩度を 18% グレーの
                           明度を保って変更。既定 1.0 = 変更なし)
+  SHADOWS=0              シャドウ (-100..100)。負で暗部を暗く、正で明るく
+  HIGHLIGHTS=0           ハイライト (-100..100)。正で明部を明るく、負で抑える
+  WHITES=0               白レベル (-100..100)。明部の白を持ち上げる /
+                          抑える
+  BLACKS=0               黒レベル (-100..100)。正で黒基準を持ち上げ、負で
+                          潰す
+  CLARITY=0              明瞭度 (-100..100)。局所コントラスト (Imaging Edge の
+                          明瞭度に相当する中周波の先鋭化)
+  DEHAZE=0               かすみ除去 0..100。暗チャンネルプライアで空気光を
+                          推定して除去 (0 = オフ)
   LENS_PROFILE=auto      auto | none | embedded | <Lensfun レンズ名>
                          auto: RAW 内蔵の補正メタデータ (Sony 等) を使用。
                                無い場合は Lensfun にフォールバック。
@@ -1078,7 +1088,9 @@ def build_params_comment(output_mode, ev, local_tone, contrast, saturation,
                          lens_profile, lens_camera, lens_applied,
                          hdr_max_nits, max_dim, jpeg_quality,
                          gainmap_quality, gainmap_scale,
-                         hdr_auto=False, hdr_effective_nits=None):
+                         hdr_auto=False, hdr_effective_nits=None,
+                         shadows=0.0, highlights=0.0, whites=0.0, blacks=0.0,
+                         clarity=0.0, dehaze=0.0):
     """出力 JPEG の EXIF UserComment に記録する適用オプション (key=value,...)。"""
     hdr_params = [("hdr_max_nits", "auto" if hdr_auto else float(hdr_max_nits))]
     if hdr_auto and hdr_effective_nits is not None:
@@ -1091,6 +1103,12 @@ def build_params_comment(output_mode, ev, local_tone, contrast, saturation,
         ("local_tone_strength", float(local_tone)),
         ("contrast", float(contrast)),
         ("saturation", float(saturation)),
+        ("shadows", float(shadows)),
+        ("highlights", float(highlights)),
+        ("whites", float(whites)),
+        ("blacks", float(blacks)),
+        ("clarity", float(clarity)),
+        ("dehaze", float(dehaze)),
         ("lens_profile", lens_profile),
         ("lens_camera", lens_camera),
         ("lens_applied", lens_applied),
@@ -1201,38 +1219,118 @@ def process(args):
         luma_g = np.float32(0.69173852)
         luma_b = np.float32(0.07928691)
 
-        # パス1: ローカルトーン補正が有効なときだけ、低解像度のローカル log
-        # 輝度ベースを作る。LOCAL_TONE_STRENGTH=0 (既定) では不要な
-        # 約 2 x 96 MB の確保を避ける。
+        local_tone = float(args.local_tone)
+        clarity = float(getattr(args, "clarity", 0.0))
+        dehaze = float(getattr(args, "dehaze", 0.0))
+        shadows = float(getattr(args, "shadows", 0.0))
+        highlights = float(getattr(args, "highlights", 0.0))
+        whites = float(getattr(args, "whites", 0.0))
+        blacks = float(getattr(args, "blacks", 0.0))
+
+        # パス1: ローカル系の補正 (ローカルトーン/明瞭度/かすみ除去) が
+        # 有効なときだけ、低解像度の RGB と log 輝度を作る。既定では
+        # 全解像度の追加バッファを確保しない。
         base = None
-        if args.local_tone > 0.0:
-            log_y = np.empty((FH, FW), dtype=np.float32)
-            for y0 in range(0, FH, chunk_rows):
-                y1 = min(FH, y0 + chunk_rows)
+        clarity_base = None
+        dehaze_inv = None
+        dehaze_a = None
+        if local_tone > 0.0 or clarity != 0.0 or dehaze > 0.0:
+            # 低解像度マップは長辺 512 程度。PFM を分割してブロック平均する。
+            bs = max(1, int(math.ceil(max(FW, FH) / 512.0)))
+            sw = (FW + bs - 1) // bs
+            sh = (FH + bs - 1) // bs
+            small_rgb = np.zeros((sh, sw, 3), dtype=np.float32)
+            pre_rows = max(1, 128 // bs) * bs
+            pad_w = sw * bs - FW
+            for y0 in range(0, FH, pre_rows):
+                y1 = min(FH, y0 + pre_rows)
                 X = pfm.read_rows(y0, y1)
                 if args.ev != 0.0:
                     X *= ev_scale
                 np.maximum(X, np.float32(0.0), out=X)
-                Y = luma_r * X[..., 0] + luma_g * X[..., 1] + luma_b * X[..., 2]
-                np.maximum(Y, eps, out=Y)
-                np.log2(Y, out=Y)
-                log_y[y0:y1, :] = Y
-                del X, Y
+                h = y1 - y0
+                pad_h = (-h) % bs
+                if pad_h or pad_w:
+                    Xp = np.pad(X, ((0, pad_h), (0, pad_w), (0, 0)),
+                                mode="edge")
+                else:
+                    Xp = X
+                nb = (h + pad_h) // bs
+                blocks = Xp.reshape(nb, bs, sw, bs, 3).mean(
+                    axis=(1, 3), dtype=np.float32)
+                small_rgb[y0 // bs:y0 // bs + nb] = blocks
+                del X, Xp, blocks
 
-            scale = 384.0 / float(max(FW, FH))
-            w2 = max(32, int(round(FW * scale)))
-            h2 = max(32, int(round(FH * scale)))
-            small = resize_f32(log_y, (w2, h2), BILINEAR)
-            del log_y
-            small = blur_lowres(small, 10.0)
-            base = resize_f32(small, (FW, FH), BICUBIC)
-            del small
-            log(verbose, "ローカルトーン基準: %dx%d -> %dx%d, sigma=10, 係数=%.3f"
-                % (FW, FH, w2, h2, args.local_tone * 0.70))
+            # かすみ除去: 暗チャンネルプライアを低解像度で推定する。
+            if dehaze > 0.0:
+                dark0 = small_rgb.min(axis=2)
+                r = max(1, int(round(max(sw, sh) / 72.0)))
+                padded = np.pad(dark0, r, mode="edge")
+                dc0 = np.full_like(dark0, np.float32(np.inf))
+                for dy in range(2 * r + 1):
+                    for dx in range(2 * r + 1):
+                        np.minimum(dc0, padded[dy:dy + sh, dx:dx + sw],
+                                   out=dc0)
+                thresh = float(np.percentile(dc0, 99.9))
+                mask = dc0 >= thresh
+                if not np.any(mask):
+                    mask = dc0 >= float(dc0.max())
+                a_est = small_rgb[mask].mean(axis=0).astype(np.float32)
+                a_est = np.maximum(a_est, np.float32(1e-4))
+                ratio = small_rgb / a_est[None, None, :]
+                darkn = ratio.min(axis=2)
+                padded = np.pad(darkn, r, mode="edge")
+                dcn = np.full_like(darkn, np.float32(np.inf))
+                for dy in range(2 * r + 1):
+                    for dx in range(2 * r + 1):
+                        np.minimum(dcn, padded[dy:dy + sh, dx:dx + sw],
+                                   out=dcn)
+                t = np.float32(1.0) - np.float32(0.95) * dcn
+                np.clip(t, np.float32(0.10), np.float32(1.0), out=t)
+                t = blur_lowres(t, max(1.0, max(sw, sh) / 250.0))
+                np.clip(t, np.float32(0.10), np.float32(1.0), out=t)
+                dehaze_a = a_est
+                # ローカル系の基準はかすみ除去後の低解像度画像から作る。
+                s = np.float32(dehaze / 100.0)
+                inv = np.float32(1.0) / t
+                m = np.float32(1.0) + s * (inv - np.float32(1.0))
+                cs = s * (np.float32(1.0) - inv)
+                small_rgb = np.maximum(
+                    small_rgb * m[..., None]
+                    + cs[..., None] * a_est[None, None, :],
+                    np.float32(0.0))
+                dehaze_inv = resize_f32(inv, (FW, FH), BICUBIC)
+                del (dark0, padded, dc0, mask, ratio, darkn, dcn, t, inv,
+                     m, cs)
+                log(verbose, "かすみ除去: A=(%.4g,%.4g,%.4g), 低解像度=%dx%d"
+                    % (a_est[0], a_est[1], a_est[2], sw, sh))
 
-        tone_coeff = np.float32(args.local_tone * 0.70)
-        tone_lo = np.float32(-1.0 * args.local_tone)
-        tone_hi = np.float32(1.5 * args.local_tone)
+            small_y = (luma_r * small_rgb[..., 0]
+                       + luma_g * small_rgb[..., 1]
+                       + luma_b * small_rgb[..., 2])
+            np.maximum(small_y, eps, out=small_y)
+            np.log2(small_y, out=small_y)
+            small_log = small_y
+            del small_rgb, small_y
+            smax = float(max(sw, sh))
+            if local_tone > 0.0:
+                sigma = max(1.0, 10.0 * smax / 384.0)
+                small = blur_lowres(small_log, sigma)
+                base = resize_f32(small, (FW, FH), BICUBIC)
+                del small
+                log(verbose, "ローカルトーン基準: %dx%d, sigma=%.2f, 係数=%.3f"
+                    % (sw, sh, sigma, local_tone * 0.70))
+            if clarity != 0.0:
+                sigma = max(0.8, 2.0 * smax / 512.0)
+                small = blur_lowres(small_log, sigma)
+                clarity_base = resize_f32(small, (FW, FH), BICUBIC)
+                del small
+                log(verbose, "明瞭度基準: %dx%d, sigma=%.2f" % (sw, sh, sigma))
+            del small_log
+
+        tone_coeff = np.float32(local_tone * 0.70)
+        tone_lo = np.float32(-1.0 * local_tone)
+        tone_hi = np.float32(1.5 * local_tone)
         sdr_knee = np.float32(0.70)
         hdr_max = np.float32(args.hdr_max)
         sdr_white_nits = np.float32(203.0)
@@ -1252,6 +1350,60 @@ def process(args):
                 if args.ev != 0.0:
                     X *= ev_scale
                 np.maximum(X, np.float32(0.0), out=X)
+
+                # ---- かすみ除去: 低解像度の透過マップを全解像度に適用。
+                if dehaze_inv is not None:
+                    inv = dehaze_inv[py0:py1, cx:cx + CW]
+                    s = np.float32(dehaze / 100.0)
+                    X += (s * (inv - np.float32(1.0)))[..., None] * (
+                        X - dehaze_a[None, None, :])
+                    np.maximum(X, np.float32(0.0), out=X)
+                    del inv
+
+                # ---- Imaging Edge 相当のトーン調整 (Shadows / Highlights /
+                # Whites / Blacks) と明瞭度 (Clarity)。輝度 (log2) に対して
+                # 補正量を求め、RGB 共通のゲインとして適用する (色相を保つ)。
+                if (shadows != 0.0 or highlights != 0.0 or whites != 0.0
+                        or clarity != 0.0):
+                    y = (luma_r * X[..., 0] + luma_g * X[..., 1]
+                         + luma_b * X[..., 2])
+                    np.maximum(y, eps, out=y)
+                    np.log2(y, out=y)
+                    delta = np.zeros_like(y)
+                    if shadows != 0.0:
+                        up = np.clip((y + np.float32(8.5)) * np.float32(0.25),
+                                     np.float32(0.0), np.float32(1.0))
+                        down = np.clip((np.float32(0.0) - y) * np.float32(0.4),
+                                       np.float32(0.0), np.float32(1.0))
+                        m = up * up * (np.float32(3.0) - np.float32(2.0) * up)
+                        m *= down * down * (np.float32(3.0) - np.float32(2.0) * down)
+                        delta += np.float32(shadows / 100.0 * 0.7) * m
+                        del up, down, m
+                    if highlights != 0.0:
+                        m = np.clip((y + np.float32(2.5)) * np.float32(1.0 / 3.0),
+                                    np.float32(0.0), np.float32(1.0))
+                        m = m * m * (np.float32(3.0) - np.float32(2.0) * m)
+                        delta += np.float32(highlights / 100.0 * 0.7) * m
+                        del m
+                    if whites != 0.0:
+                        m = np.clip((y + np.float32(1.5)) * np.float32(0.4),
+                                    np.float32(0.0), np.float32(1.0))
+                        m = m * m * (np.float32(3.0) - np.float32(2.0) * m)
+                        delta += np.float32(whites / 100.0 * 0.7) * m
+                        del m
+                    if clarity != 0.0:
+                        detail = y - clarity_base[py0:py1, cx:cx + CW]
+                        np.clip(detail, np.float32(-4.0), np.float32(4.0),
+                                out=detail)
+                        detail *= np.float32(clarity / 100.0 * 0.5)
+                        np.clip(detail, np.float32(-0.75), np.float32(0.75),
+                                out=detail)
+                        delta += detail
+                        del detail
+                    np.clip(delta, np.float32(-4.0), np.float32(4.0), out=delta)
+                    np.exp2(delta, out=delta)
+                    X *= delta[..., None]
+                    del y, delta
 
                 if args.local_tone > 0.0:
                     delta = (pivot - base[py0:py1, cx:cx + CW]) * tone_coeff
@@ -1284,6 +1436,14 @@ def process(args):
                                  curve_pivot
                                  + (np.float32(1.0) - curve_pivot) * hi)
                     del c, a, b, curve_pivot, lo, hi
+
+                # ---- 黒レベル: リニア RGB にオフセットを加減して黒を持ち上げる /
+                # 潰す (Imaging Edge の Blacks に相当)。乗算ゲインでは 0 が
+                # 0 のままになるため、加算で黒基準を動かす。
+                if blacks != 0.0:
+                    X += np.float32(blacks / 100.0 * 0.004)
+                    if blacks < 0.0:
+                        np.maximum(X, np.float32(0.0), out=X)
 
                 # ---- HDR10 側: リニア Display P3 -> リニア BT.2020 に変換し、
                 # 絶対輝度 (SDR 白 = 203 nit) にして PQ 符号化 (16bit RGB)。
@@ -1397,7 +1557,7 @@ def process(args):
             if png_w is not None and not png_w.finished:
                 png_w.close()
 
-        del base
+        del base, clarity_base, dehaze_inv, dehaze_a
 
         if is_hdr10:
             log(verbose, "保存しました %s (%dx%d, HDR10 PNG, ピーク=%.1f nit)"
@@ -1443,6 +1603,12 @@ def main(argv=None):
     local_tone = env_float("LOCAL_TONE_STRENGTH", 0, 0, 1)
     contrast = env_float("CONTRAST", 1.0, 0, 2)
     saturation = env_float("SATURATION", 1.0, 0, 2)
+    shadows = env_float("SHADOWS", 0, -100, 100)
+    highlights = env_float("HIGHLIGHTS", 0, -100, 100)
+    whites = env_float("WHITES", 0, -100, 100)
+    blacks = env_float("BLACKS", 0, -100, 100)
+    clarity = env_float("CLARITY", 0, -100, 100)
+    dehaze = env_float("DEHAZE", 0, 0, 100)
     lens_profile = os.environ.get("LENS_PROFILE", "auto")
     lens_camera = os.environ.get("LENS_CAMERA", "")
     output_mode = os.environ.get("OUTPUT_MODE", "ultrahdr")
@@ -1648,15 +1814,21 @@ def main(argv=None):
                 output_mode, ev, local_tone, contrast, saturation, lens_profile,
                 lens_camera, lens_applied, hdr_max_nits, max_dim, jpeg_quality,
                 gainmap_quality, gainmap_scale,
-                hdr_auto=hdr_auto, hdr_effective_nits=None)
+                hdr_auto=hdr_auto, hdr_effective_nits=None,
+                shadows=shadows, highlights=highlights, whites=whites,
+                blacks=blacks, clarity=clarity, dehaze=dehaze)
         if verbose:
-            log(True, "トーンマップ (EV=%s, ローカルトーン=%s, コントラスト=%s, 彩度=%s, 出力=%s)"
-                % (ev, local_tone, contrast, saturation, output_mode))
+            log(True, "トーンマップ (EV=%s, ローカルトーン=%s, コントラスト=%s, 彩度=%s, "
+                "シャドウ=%s, ハイライト=%s, 白=%s, 黒=%s, 明瞭度=%s, かすみ=%s, 出力=%s)"
+                % (ev, local_tone, contrast, saturation, shadows, highlights,
+                   whites, blacks, clarity, dehaze, output_mode))
         args = SimpleNamespace(
             pfm=scene_pfm, out_sdr=base_jpg, out_hdr=hdr_raw,
             out_hdr10=hdr10_png, comment=png_comment,
             mode=output_mode, ev=ev, local_tone=local_tone, contrast=contrast,
-            saturation=saturation, hdr_max=hdr_max_nits,
+            saturation=saturation, shadows=shadows, highlights=highlights,
+            whites=whites, blacks=blacks, clarity=clarity, dehaze=dehaze,
+            hdr_max=hdr_max_nits,
             hdr_auto=hdr_auto,
             gainmap_scale=gainmap_scale,
             quality=jpeg_quality, icc=base_icc, verbose=verbose,
@@ -1704,7 +1876,9 @@ def main(argv=None):
                 output_mode, ev, local_tone, contrast, saturation, lens_profile,
                 lens_camera, lens_applied, hdr_max_nits, max_dim, jpeg_quality,
                 gainmap_quality, gainmap_scale,
-                hdr_auto=hdr_auto, hdr_effective_nits=hdr_effective_nits)
+                hdr_auto=hdr_auto, hdr_effective_nits=hdr_effective_nits,
+                shadows=shadows, highlights=highlights, whites=whites,
+                blacks=blacks, clarity=clarity, dehaze=dehaze)
             copy_exif(input_path, final_file, W, H, verbose, comment,
                       exiftool_config)
 

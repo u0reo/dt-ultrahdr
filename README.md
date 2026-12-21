@@ -12,7 +12,8 @@ libultrahdr の `ultrahdr_app` で Ultra HDR を生成します。
 - 元 RAW の標準 EXIF・GPS・Sony メーカーノートを出力 JPEG に引き継ぐ
   （向き補正済みのため `Orientation=1`、画像サイズ更新、Sony IDC の ARW 編集履歴は除外）
 - 適用オプションは EXIF `UserComment` に `key=value,key=value,...` 形式で記録
-  （`lens_applied` に実際に使われたレンズ補正方式 `none` / `embedded` / `lensfun` を記録）
+  （`lens_applied` に実際に使われたレンズ補正方式 `none` / `embedded` / `lensfun` を記録。
+  `shadows` / `highlights` / `whites` / `blacks` / `clarity` / `dehaze` も記録）
 - ベース JPEG は 4:2:2・品質 95（`JPEG_QUALITY=95`）、ゲインマップは 1/4 スケール・品質 95
 
 ## 主な環境変数
@@ -26,8 +27,14 @@ libultrahdr の `ultrahdr_app` で Ultra HDR を生成します。
 | `OUTPUT_MODE` | `ultrahdr` | `ultrahdr`（Display P3 Ultra HDR JPEG）、`srgb`（SDR sRGB JPEG）、または `hdr10`（HDR10 動画用 16bit PQ/BT.2020 PNG） | ○ |
 | `EXPOSURE_EV` | `auto` | 露出補正（段）。`auto` は RAW の撮影時露出補正を適用、数値で上書き | ○ |
 | `LOCAL_TONE_STRENGTH` | `0` | ローカルトーン補正（暗部を持ち上げ明部を抑える局所的な明暗補正）の強さ 0..1 | ○ |
-| `CONTRAST` | `1.0` | S カーブの強さ 0..2 | ○ |
+| `CONTRAST` | `1.0` | S カーブの強さ 0..2（0 = なし、1 = 標準、2 = 強め） | ○ |
 | `SATURATION` | `1.0` | 彩度係数 0..2 | ○ |
+| `SHADOWS` | `0` | シャドウ -100..100。負で暗部を暗く、正で明るくする | ○ |
+| `HIGHLIGHTS` | `0` | ハイライト -100..100。正で明部を明るく、負で抑える | ○ |
+| `WHITES` | `0` | 白レベル -100..100。明部を中心に全体の明るさを調整 | ○ |
+| `BLACKS` | `0` | 黒レベル -100..100。正で黒基準を持ち上げ、負で潰す（リニア RGB への加算オフセット） | ○ |
+| `CLARITY` | `0` | 明瞭度 -100..100。低解像度の log 輝度を使った中周波の局所コントラスト | ○ |
+| `DEHAZE` | `0` | かすみ除去 0..100。暗チャンネルプライアで空気光と透過マップを低解像度推定して除去（0 = オフ） | ○ |
 | `LENS_PROFILE` | `auto` | `auto` / `none` / `embedded` / Lensfun レンズ名 | ○ |
 | `LENS_CAMERA` | 空 | レンズ名指定時のカメラ Model 上書き | ○ |
 | `HDR_MAX_NITS` | `auto` | Ultra HDR の HDR 上限（nit）。`auto` はゲインマップ解像度のブロック平均ピーク（最大 RGB）を 1000 nit 単位で切り上げて、さらに +1000 した値（下限 1000・上限 10000）、数値は 203..10000 で固定。HDR10 では `auto` は PQ 上限の 10000 nit まで保持して実際のピーク nit を表示、数値はクリップ上限 | ○ |
@@ -284,6 +291,26 @@ OUTPUT_MODE=srgb MAX_DIM=2048 ./dt-ultrahdr.py input.ARW output_srgb.jpg
 ```
 
 `./dt-ultrahdr.py --help` で全オプションを確認できます。
+
+### Imaging Edge の調整値に寄せる例
+
+Imaging Edge Desktop で編集した ARW は、RAW 内の SonyIDC 情報と XML に
+露出・コントラスト・シャドウ・黒レベル・明瞭度・色温度などの調整値が残ります。
+`SHADOWS` / `HIGHLIGHTS` / `WHITES` / `BLACKS` / `CLARITY` は Imaging Edge の
+スライダーと同じ -100..100 の向きで指定できます。ホワイトバランスは
+darktable の撮影時設定（as-shot）を使うため、ここでは色温度は上書きしません。
+
+```sh
+# startrail/DSC02607.ARW の例:
+# Exposure=+1.00 EV, Shadows=-80, Blacks=+80, Clarity=+50
+# 夜空は既定の S カーブだと暗く潰れやすいので CONTRAST=0、彩度は少し上げる
+EXPOSURE_EV=1 CONTRAST=0 SATURATION=1.3 \
+  SHADOWS=-80 BLACKS=80 CLARITY=50 \
+  ./dt-ultrahdr.py startrail/DSC02607.ARW startrail/DSC02607_ie.jpg
+```
+
+`DEHAZE` はかすみのある風景向けです（例: `DEHAZE=30`）。0 でオフになり、
+既定の現像結果には影響しません。
 
 ## 並列処理
 
