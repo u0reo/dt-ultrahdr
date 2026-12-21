@@ -53,7 +53,9 @@ usage() {
       連番フレーム向け。EXIF は付与せず、適用オプションを PNG の
       Comment (tEXt) に記録します。PNG は cICP チャンクを含みます。
 
-ホワイトバランスは RAW の撮影時設定 (as-shot) を使用します。
+ホワイトバランスは既定で RAW の撮影時設定 (as-shot) を使用します。
+WB_TEMPERATURE に色温度を指定すると上書きできます。ノイズ軽減は
+NOISE_REDUCTION で有効にします。
 出力は RAW の DefaultCropOrigin/Size に従ってクロップし、EXIF Orientation の
 向きで保存します。撮影時の露出補正 (ExposureCompensation) も自動で適用します。
 元 RAW の EXIF (撮影情報・GPS・Sony メーカーノート) を出力 JPEG に引き継ぎます
@@ -88,6 +90,18 @@ usage() {
                           明瞭度に相当する中周波の先鋭化)
   DEHAZE=0               かすみ除去 0..100。暗チャンネルプライアで空気光を
                           推定して除去 (0 = オフ)
+  WB_TEMPERATURE=auto    ホワイトバランスの色温度 (K)。auto は RAW の撮影時
+                          設定 (as-shot) を使用。数値は 1901..25000 K で指定
+                          (darktable の temperature モジュールに反映)
+  WB_TINT=1.0            ホワイトバランスのティント 0.135..2.326
+                          (1.0 = 標準。WB_TEMPERATURE に数値を指定したとき
+                          だけ有効)
+  NOISE_REDUCTION=0      ノイズ軽減の強さ 0..100 (0 = オフ)。輝度と色差を
+                          エッジ保存型フィルタ (guided filter) で平滑化
+  NR_EDGE=50             エッジ部のノイズ軽減 0..100
+                          (NOISE_REDUCTION が 0 より大きいとき有効)
+  NR_COLOR=50            色ノイズ軽減 0..100
+                          (NOISE_REDUCTION が 0 より大きいとき有効)
   LENS_PROFILE=auto      auto | none | embedded | <Lensfun レンズ名>
                          auto: RAW 内蔵の補正メタデータ (Sony 等) を使用。
                                無い場合は Lensfun にフォールバック。
@@ -199,6 +213,11 @@ WHITES=${WHITES:-0}
 BLACKS=${BLACKS:-0}
 CLARITY=${CLARITY:-0}
 DEHAZE=${DEHAZE:-0}
+WB_TEMPERATURE=${WB_TEMPERATURE:-auto}
+WB_TINT=${WB_TINT:-1.0}
+NOISE_REDUCTION=${NOISE_REDUCTION:-0}
+NR_EDGE=${NR_EDGE:-50}
+NR_COLOR=${NR_COLOR:-50}
 LENS_PROFILE=${LENS_PROFILE:-auto}
 LENS_CAMERA=${LENS_CAMERA:-}
 OUTPUT_MODE=${OUTPUT_MODE:-ultrahdr}
@@ -247,6 +266,24 @@ validate_range WHITES "$WHITES" -100 100
 validate_range BLACKS "$BLACKS" -100 100
 validate_range CLARITY "$CLARITY" -100 100
 validate_range DEHAZE "$DEHAZE" 0 100
+validate_range WB_TINT "$WB_TINT" 0.135 2.326
+validate_range NOISE_REDUCTION "$NOISE_REDUCTION" 0 100
+validate_range NR_EDGE "$NR_EDGE" 0 100
+validate_range NR_COLOR "$NR_COLOR" 0 100
+WB_TEMP_PY=auto
+case "$WB_TEMPERATURE" in
+  auto|AUTO|Auto)
+    WB_TEMPERATURE=auto
+    if ! awk -v x="$WB_TINT" 'BEGIN { exit !(x + 0 == 1) }'; then
+      die "WB_TINT は WB_TEMPERATURE に数値を指定したときだけ有効です"
+    fi
+    ;;
+  *)
+    case "$WB_TEMPERATURE" in *K|*k) WB_TEMPERATURE=${WB_TEMPERATURE%?} ;; esac
+    validate_range WB_TEMPERATURE "$WB_TEMPERATURE" 1901 25000
+    WB_TEMP_PY=$WB_TEMPERATURE
+    ;;
+esac
 HDR_AUTO=0
 case "$HDR_MAX_NITS" in
   auto|AUTO|Auto)
@@ -502,6 +539,153 @@ IO9D72bvie+s78/v8vAV8DjwW/B+8KHwxfDo8QvxLvFR8XTxmPG78d7yAfIk8kjya/KO8rHy1fL4
 AP8l/0n/bf+S/7b/2///Y2hybQAAAAAAAwAAAACj1wAAVHsAAEzNAACZmgAAJmYAAA9c
 B64_SMALL_SRGB
 
+# ------------------------------------------------------------- WB (Kelvin)
+# WB_TEMPERATURE が数値のとき、darktable の temperature モジュール用の
+# パラメータ (20 バイトの hex) を計算する。cameras.xml の ColorMatrix を
+# 使い、darktable と同じ式 (4000K 未満は黒体、以上は CIE 昼光) で
+# カメラ RGB の乗数を求める。
+WB_HEX=""
+if [ "$WB_TEMP_PY" != "auto" ]; then
+  if ! WB_HEX=$(python3 - "$INPUT" "$WB_TEMP_PY" "$WB_TINT" "$VERBOSE" <<'PYWB'
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+import numpy as np
+
+
+def fail(msg):
+    print('dt-ultrahdr: エラー: ' + msg, file=sys.stderr)
+    raise SystemExit(1)
+
+
+input_path, temp_raw, tint_raw, verbose = sys.argv[1:5]
+temp_k = float(temp_raw)
+tint = float(tint_raw)
+exiftool = shutil.which('exiftool')
+if not exiftool:
+    fail('WB_TEMPERATURE を指定するには exiftool が必要です')
+res = subprocess.run([exiftool, '-j', '-Make', '-Model', input_path],
+                     capture_output=True, text=True, check=False)
+if res.returncode != 0 or not res.stdout.strip():
+    fail('WB_TEMPERATURE 用に RAW の Make/Model を読み取れませんでした')
+try:
+    info = json.loads(res.stdout)[0]
+except (ValueError, IndexError):
+    fail('WB_TEMPERATURE 用に RAW の Make/Model を読み取れませんでした')
+make = str(info.get('Make', ''))
+model = str(info.get('Model', ''))
+
+candidates = []
+dt = shutil.which('darktable-cli')
+if dt:
+    prefix = os.path.dirname(os.path.dirname(os.path.realpath(dt)))
+    candidates += [
+        os.path.join(prefix, 'share', 'darktable', 'rawspeed', 'cameras.xml'),
+        os.path.join(prefix, 'share', 'darktable', 'cameras.xml'),
+    ]
+candidates += [
+    '/usr/share/darktable/rawspeed/cameras.xml',
+    '/usr/local/share/darktable/rawspeed/cameras.xml',
+    '/usr/share/darktable/cameras.xml',
+]
+xml_path = next((p for p in candidates if os.path.isfile(p)), None)
+if not xml_path:
+    fail('darktable の cameras.xml が見つかりません')
+try:
+    root = ET.parse(xml_path).getroot()
+except (OSError, ET.ParseError):
+    fail('darktable の cameras.xml を読み込めませんでした')
+make_c = make.strip().casefold()
+model_c = model.strip().casefold()
+cam = None
+for node in root.iter('Camera'):
+    cmake = (node.attrib.get('make') or '').strip().casefold()
+    cmodel = (node.attrib.get('model') or '').strip().casefold()
+    if cmodel == model_c and (not make_c or cmake == make_c):
+        cam = node
+        break
+    for ident in node.findall('ID'):
+        imake = (ident.attrib.get('make') or '').strip().casefold()
+        imodel = (ident.attrib.get('model') or '').strip().casefold()
+        if imodel == model_c and (not make_c or imake == make_c or imake == cmake):
+            cam = node
+            break
+    if cam is not None:
+        break
+if cam is None:
+    for node in root.iter('Camera'):
+        if (node.attrib.get('model') or '').strip().casefold() == model_c:
+            cam = node
+            break
+if cam is None:
+    fail('カメラ (%s %s) が %s に見つかりません' % (make, model, xml_path))
+matrix = None
+for cm in cam.findall('.//ColorMatrix'):
+    rows = []
+    for row in cm.findall('ColorMatrixRow'):
+        vals = [int(v) for v in (row.text or '').split()]
+        if len(vals) >= 3:
+            rows.append(vals[:3])
+    if len(rows) >= 3:
+        matrix = np.array(rows[:3], dtype=np.float64) / 10000.0
+        break
+if matrix is None:
+    fail('カメラ (%s %s) のカラーマトリクスが見つかりません' % (make, model))
+
+if temp_k < 4000.0:
+    t = temp_k
+    x = (-0.2661239e9 / t ** 3 - 0.2343589e6 / t ** 2
+         + 0.8776956e3 / t + 0.179910)
+    if t < 2222.0:
+        y = (-1.1063814 * x ** 3 - 1.34811020 * x ** 2
+             + 2.18555832 * x - 0.20219683)
+    else:
+        y = (-0.9549476 * x ** 3 - 1.37418593 * x ** 2
+             + 2.09137015 * x - 0.16748867)
+    xyz = np.array([x / y, 1.0, (1.0 - x - y) / y], dtype=np.float64)
+else:
+    t = temp_k
+    if t <= 7000.0:
+        x = (-4.6070e9 / t ** 3 + 2.9678e6 / t ** 2
+             + 0.09911e3 / t + 0.244063)
+    else:
+        x = (-2.0064e9 / t ** 3 + 1.9018e6 / t ** 2
+             + 0.24748e3 / t + 0.237040)
+    y = -3.000 * x * x + 2.870 * x - 0.275
+    m = 0.0241 + 0.2562 * x - 0.7341 * y
+    m1 = (-1.3515 - 1.7703 * x + 5.9114 * y) / m
+    m2 = (0.0300 - 31.4424 * x + 30.0717 * y) / m
+    i0 = np.array((2049.11675760, 2135.33370325, 2474.02821150))
+    i1 = np.array((37.49017115, 38.51781635, 696.28509550))
+    i2 = np.array((42.62106785, 15.25851660, -47.18035250))
+    xyz = i0 + m1 * i1 + m2 * i2
+    xyz /= float(xyz.max())
+xyz[1] /= tint
+cam_xyz = matrix @ xyz
+if np.any(cam_xyz <= 0.0):
+    fail('WB_TEMPERATURE/WB_TINT から有効なホワイトバランス係数を計算できません')
+mul = 1.0 / cam_xyz
+red = float(mul[0] / mul[1])
+green = 1.0
+blue = float(mul[2] / mul[1])
+if not (0.0 < red <= 8.0 and 0.0 < blue <= 8.0):
+    fail('WB_TEMPERATURE/WB_TINT の係数が範囲外です (R=%.3f, B=%.3f)'
+         % (red, blue))
+if verbose == '1':
+    print('dt-ultrahdr: ホワイトバランス: %.0fK, tint=%.3f -> R=%.4f G=%.4f B=%.4f'
+          % (temp_k, tint, red, green, blue), file=sys.stderr)
+print(struct.pack('<4fi', red, green, blue, float('nan'), 2).hex())
+PYWB
+  ); then
+    die "ホワイトバランス係数の計算に失敗しました"
+  fi
+fi
+
 # レンズ補正モジュールだけを持つ最小の履歴 (darktable lens モジュール v6、
 # 316 バイトのパラメータ)。darktable の既定プリセットを避けるため、
 # 毎回この XMP を明示して読み込ませる。
@@ -565,6 +749,36 @@ cat > "$TMP/lens_none.xmp" <<'XMP_NONE'
  </rdf:RDF>
 </x:xmpmeta>
 XMP_NONE
+
+# WB_TEMPERATURE が指定されていれば temperature モジュールを履歴に追加する。
+if [ -n "$WB_HEX" ]; then
+  for xmp in "$TMP/lens_lensfun.xmp" "$TMP/lens_none.xmp"; do
+    python3 - "$xmp" "$WB_HEX" <<'PYINJ' || die "WB 用 XMP の作成に失敗しました"
+import sys
+path, params = sys.argv[1], sys.argv[2]
+with open(path, encoding='utf-8') as f:
+    text = f.read()
+li = (
+    '     <rdf:li\n'
+    '      darktable:num="1"\n'
+    '      darktable:operation="temperature"\n'
+    '      darktable:enabled="1"\n'
+    '      darktable:modversion="4"\n'
+    '      darktable:params="%s"\n'
+    '      darktable:multi_name=""\n'
+    '      darktable:multi_priority="0"\n'
+    '      darktable:blendop_version="10"\n'
+    '      darktable:blendop_params="gz14eJxjYIAACQYYOOHEgAYY0QVwggZ7CB6pfNoAAEkgGQQ="/>\n'
+    % params
+)
+text = text.replace('darktable:history_end="1"',
+                    'darktable:history_end="2"', 1)
+text = text.replace('    </rdf:Seq>', li + '    </rdf:Seq>', 1)
+with open(path, 'w', encoding='utf-8') as f:
+    f.write(text)
+PYINJ
+  done
+fi
 
 # ------------------------------------------------------------- レンズ補正
 # LENS_PROFILE の値で darktable の lens モジュールの動作を切り替える:
@@ -658,8 +872,8 @@ else
 fi
 
 if [ "$VERBOSE" = "1" ]; then
-  printf '%s: トーンマップ (EV=%s, ローカルトーン=%s, コントラスト=%s, 彩度=%s, シャドウ=%s, ハイライト=%s, 白=%s, 黒=%s, 明瞭度=%s, かすみ=%s, 出力=%s)\n' \
-    "$PROG" "$EXPOSURE_EV" "$LOCAL_TONE_STRENGTH" "$CONTRAST" "$SATURATION" "$SHADOWS" "$HIGHLIGHTS" "$WHITES" "$BLACKS" "$CLARITY" "$DEHAZE" "$OUTPUT_MODE" >&2
+  printf '%s: トーンマップ (EV=%s, ローカルトーン=%s, コントラスト=%s, 彩度=%s, シャドウ=%s, ハイライト=%s, 白=%s, 黒=%s, 明瞭度=%s, かすみ=%s, WB=%sK tint=%s, NR=%s/%s/%s, 出力=%s)\n' \
+    "$PROG" "$EXPOSURE_EV" "$LOCAL_TONE_STRENGTH" "$CONTRAST" "$SATURATION" "$SHADOWS" "$HIGHLIGHTS" "$WHITES" "$BLACKS" "$CLARITY" "$DEHAZE" "$WB_TEMP_PY" "$WB_TINT" "$NOISE_REDUCTION" "$NR_EDGE" "$NR_COLOR" "$OUTPUT_MODE" >&2
 fi
 
 if ! python3 - \
@@ -679,6 +893,11 @@ if ! python3 - \
   --blacks "$BLACKS" \
   --clarity "$CLARITY" \
   --dehaze "$DEHAZE" \
+  --wb-temperature "$WB_TEMP_PY" \
+  --wb-tint "$WB_TINT" \
+  --noise-reduction "$NOISE_REDUCTION" \
+  --nr-edge "$NR_EDGE" \
+  --nr-color "$NR_COLOR" \
   --hdr-max "$HDR_MAX_NITS_PY" \
   --hdr-auto "$HDR_AUTO" \
   --quality "$JPEG_QUALITY" \
@@ -791,6 +1010,100 @@ def blur_lowres(arr, sigma):
     out = np.zeros_like(arr)
     for i, weight in enumerate(k):
         out += weight * pad[i:i + h, :]
+    return out
+
+
+def _box_mean(a, r):
+    """端を複製して半径 r のボックス平均を取る (cumsum で省メモリ・高速)。"""
+    if r <= 0:
+        return a.astype(np.float32, copy=True)
+    h, w = a.shape
+    ap = np.pad(a, ((r, r), (r, r)), mode='edge')
+    cs = np.cumsum(ap, axis=1, dtype=np.float64)
+    cs = np.concatenate(
+        [np.zeros((cs.shape[0], 1), dtype=np.float64), cs], axis=1)
+    hs = cs[:, 2 * r + 1:2 * r + 1 + w] - cs[:, :w]
+    cs2 = np.cumsum(hs, axis=0, dtype=np.float64)
+    cs2 = np.concatenate(
+        [np.zeros((1, w), dtype=np.float64), cs2], axis=0)
+    vs = cs2[2 * r + 1:2 * r + 1 + h, :] - cs2[:h, :]
+    out = (vs / float((2 * r + 1) ** 2)).astype(np.float32)
+    del ap, cs, hs, cs2, vs
+    return out
+
+
+def _guided_self(guidance, r, eps):
+    mean_i = _box_mean(guidance, r)
+    corr = _box_mean(guidance * guidance, r)
+    var = corr - mean_i * mean_i
+    np.maximum(var, np.float32(0.0), out=var)
+    a = var / (var + np.float32(eps))
+    b = mean_i * (np.float32(1.0) - a)
+    out = _box_mean(a, r) * guidance + _box_mean(b, r)
+    del mean_i, corr, var, a, b
+    return out
+
+
+def _guided_chroma(guidance, p, mean_i, var_i, r, eps):
+    mean_p = _box_mean(p, r)
+    mean_ip = _box_mean(guidance * p, r)
+    cov = mean_ip - mean_i * mean_p
+    a = cov / (var_i + np.float32(eps))
+    b = mean_p - a * mean_i
+    out = _box_mean(a, r) * guidance + _box_mean(b, r)
+    del mean_p, mean_ip, cov, a, b
+    return out
+
+
+def denoise_rgb(X, strength, edge=50.0, color=50.0, r_luma=2, r_chroma=3):
+    """シーンリニア RGB のノイズ軽減 (log 輝度と log 色比の guided filter)。"""
+    if strength <= 0.0:
+        return X
+    luma_r = np.float32(0.22897456)   # Display P3 D65 の輝度係数
+    luma_g = np.float32(0.69173852)
+    luma_b = np.float32(0.07928691)
+    eps = np.float32(1e-4)
+    s_luma = np.float32(strength / 100.0)
+    s_chroma = np.float32(strength / 100.0 * color / 100.0)
+    edge_factor = np.float32(0.25 + 1.75 * edge / 100.0)
+
+    y = luma_r * X[..., 0] + luma_g * X[..., 1] + luma_b * X[..., 2]
+    np.maximum(y, eps, out=y)
+    np.log2(y, out=y)
+    log_y = y
+    del y
+    q_luma = _guided_self(log_y, r_luma,
+                          np.float32(0.05) * edge_factor)
+    log_y2 = log_y + s_luma * (q_luma - log_y)
+    del q_luma
+
+    log_r = np.log2(np.maximum(X[..., 0], eps))
+    log_b = np.log2(np.maximum(X[..., 2], eps))
+    cr = log_r - log_y
+    cb = log_b - log_y
+    del log_r, log_b
+    if color > 0.0:
+        mean_i = _box_mean(log_y, r_chroma)
+        var_i = _box_mean(log_y * log_y, r_chroma) - mean_i * mean_i
+        np.maximum(var_i, np.float32(0.0), out=var_i)
+        eps_c = np.float32(0.02) * edge_factor
+        q_cr = _guided_chroma(log_y, cr, mean_i, var_i, r_chroma, eps_c)
+        q_cb = _guided_chroma(log_y, cb, mean_i, var_i, r_chroma, eps_c)
+        cr = cr + s_chroma * (q_cr - cr)
+        cb = cb + s_chroma * (q_cb - cb)
+        del mean_i, var_i, q_cr, q_cb
+    del log_y
+
+    y2 = np.exp2(log_y2)
+    r2 = y2 * np.exp2(cr)
+    b2 = y2 * np.exp2(cb)
+    g2 = (y2 - luma_r * r2 - luma_b * b2) / luma_g
+    out = np.empty_like(X)
+    out[..., 0] = r2
+    out[..., 1] = g2
+    out[..., 2] = b2
+    np.maximum(out, np.float32(0.0), out=out)
+    del y2, r2, g2, b2, log_y2, cr, cb
     return out
 
 
@@ -1314,11 +1627,17 @@ def build_params_comment(output_mode, ev, local_tone, contrast, saturation,
                          gainmap_quality, gainmap_scale,
                          hdr_auto=False, hdr_effective_nits=None,
                          shadows=0.0, highlights=0.0, whites=0.0, blacks=0.0,
-                         clarity=0.0, dehaze=0.0):
+                         clarity=0.0, dehaze=0.0,
+                         wb_temperature='auto', wb_tint=1.0,
+                         noise_reduction=0.0, nr_edge=50.0, nr_color=50.0):
     """出力 JPEG/PNG に記録する適用オプション (key=value,...)。"""
     hdr_params = [('hdr_max_nits', 'auto' if hdr_auto else float(hdr_max_nits))]
     if hdr_auto and hdr_effective_nits is not None:
         hdr_params.append(('hdr_max_nits_effective', float(hdr_effective_nits)))
+    if wb_temperature == 'auto':
+        wb_param = ('wb_temperature', 'auto')
+    else:
+        wb_param = ('wb_temperature', float(wb_temperature))
     params = [
         ('tool', 'dt-ultrahdr'),
         ('format', 1),
@@ -1333,6 +1652,11 @@ def build_params_comment(output_mode, ev, local_tone, contrast, saturation,
         ('blacks', float(blacks)),
         ('clarity', float(clarity)),
         ('dehaze', float(dehaze)),
+        wb_param,
+        ('wb_tint', float(wb_tint)),
+        ('noise_reduction', float(noise_reduction)),
+        ('nr_edge', float(nr_edge)),
+        ('nr_color', float(nr_color)),
         ('lens_profile', lens_profile),
         ('lens_camera', lens_camera),
         ('lens_applied', lens_applied),
@@ -1377,6 +1701,18 @@ def process(args):
         highlights = float(getattr(args, 'highlights', 0.0))
         whites = float(getattr(args, 'whites', 0.0))
         blacks = float(getattr(args, 'blacks', 0.0))
+        noise_reduction = float(getattr(args, 'noise_reduction', 0.0))
+        nr_edge = float(getattr(args, 'nr_edge', 50.0))
+        nr_color = float(getattr(args, 'nr_color', 50.0))
+        if noise_reduction > 0.0:
+            nr_scale = max(FW, FH) / 1024.0
+            r_luma = max(1, int(round(2.0 * nr_scale)))
+            r_chroma = max(1, int(round(3.0 * nr_scale)))
+            nr_halo = 2 * max(r_luma, r_chroma)
+            log(verbose, 'ノイズ軽減: 強度=%.0f, エッジ=%.0f, 色=%.0f, 半径=%d/%d'
+                % (noise_reduction, nr_edge, nr_color, r_luma, r_chroma))
+        else:
+            r_luma = r_chroma = nr_halo = 0
 
         # パス1: ローカル系の補正 (ローカルトーン/明瞭度/かすみ除去) が
         # 有効なときだけ、低解像度の RGB と log 輝度を作る。既定では
@@ -1499,10 +1835,43 @@ def process(args):
                 oy1 = min(CH, oy0 + chunk_rows)
                 py0 = cy + oy0
                 py1 = cy + oy1
-                X = pfm.read_rows(py0, py1)[:, cx:cx + CW, :]
-                if args.ev != 0.0:
-                    X *= ev_scale
-                np.maximum(X, np.float32(0.0), out=X)
+                if noise_reduction > 0.0:
+                    # guided filter は半径の 2 倍の余白が必要。PFM から
+                    # 余白付きで読み、中央の出力範囲だけを取り出す。
+                    ey0 = py0 - nr_halo
+                    ey1 = py1 + nr_halo
+                    sy0 = max(0, ey0)
+                    sy1 = min(FH, ey1)
+                    Xb = pfm.read_rows(sy0, sy1)
+                    top_pad = sy0 - ey0
+                    bot_pad = ey1 - sy1
+                    if top_pad or bot_pad:
+                        Xb = np.pad(Xb, ((top_pad, bot_pad), (0, 0), (0, 0)),
+                                    mode='edge')
+                    ex0 = cx - nr_halo
+                    ex1 = cx + CW + nr_halo
+                    sx0 = max(0, ex0)
+                    sx1 = min(FW, ex1)
+                    Xb = Xb[:, sx0:sx1, :]
+                    left_pad = sx0 - ex0
+                    right_pad = ex1 - sx1
+                    if left_pad or right_pad:
+                        Xb = np.pad(Xb, ((0, 0), (left_pad, right_pad), (0, 0)),
+                                    mode='edge')
+                    if args.ev != 0.0:
+                        Xb *= ev_scale
+                    np.maximum(Xb, np.float32(0.0), out=Xb)
+                    Xb = denoise_rgb(
+                        Xb, noise_reduction, nr_edge, nr_color,
+                        r_luma, r_chroma)
+                    X = Xb[nr_halo:nr_halo + (py1 - py0),
+                           nr_halo:nr_halo + CW, :].copy()
+                    del Xb
+                else:
+                    X = pfm.read_rows(py0, py1)[:, cx:cx + CW, :]
+                    if args.ev != 0.0:
+                        X *= ev_scale
+                    np.maximum(X, np.float32(0.0), out=X)
 
                 # ---- かすみ除去: 低解像度の透過マップを全解像度に適用。
                 if dehaze_inv is not None:
@@ -1765,6 +2134,11 @@ def main():
     ap.add_argument('--blacks', type=float, required=True)
     ap.add_argument('--clarity', type=float, required=True)
     ap.add_argument('--dehaze', type=float, required=True)
+    ap.add_argument('--wb-temperature', default='auto')
+    ap.add_argument('--wb-tint', type=float, default=1.0)
+    ap.add_argument('--noise-reduction', type=float, default=0.0)
+    ap.add_argument('--nr-edge', type=float, default=50.0)
+    ap.add_argument('--nr-color', type=float, default=50.0)
     ap.add_argument('--hdr-max', type=float, required=True)
     ap.add_argument('--hdr-auto', type=int, default=0)
     ap.add_argument('--quality', type=int, required=True)
@@ -1793,7 +2167,10 @@ def main():
                 hdr_auto=bool(args.hdr_auto), hdr_effective_nits=None,
                 shadows=args.shadows, highlights=args.highlights,
                 whites=args.whites, blacks=args.blacks,
-                clarity=args.clarity, dehaze=args.dehaze)
+                clarity=args.clarity, dehaze=args.dehaze,
+                wb_temperature=args.wb_temperature, wb_tint=args.wb_tint,
+                noise_reduction=args.noise_reduction, nr_edge=args.nr_edge,
+                nr_color=args.nr_color)
         else:
             args.comment = None
         CW, CH, hdr_peak_nits = process(args)
@@ -1813,7 +2190,10 @@ def main():
             hdr_effective_nits=hdr_effective_nits,
             shadows=args.shadows, highlights=args.highlights,
             whites=args.whites, blacks=args.blacks,
-            clarity=args.clarity, dehaze=args.dehaze)
+            clarity=args.clarity, dehaze=args.dehaze,
+            wb_temperature=args.wb_temperature, wb_tint=args.wb_tint,
+            noise_reduction=args.noise_reduction, nr_edge=args.nr_edge,
+            nr_color=args.nr_color)
         with open(args.dims, 'w') as f:
             f.write('%d %d\n' % (CW, CH))
         with open(args.meta_out, 'w') as f:

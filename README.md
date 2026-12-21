@@ -5,7 +5,8 @@ SDR **sRGB JPEG**、または HDR10 動画用の **PQ / BT.2020 16bit PNG** に�
 darktable-cli でシーンリニア現像し、numpy / Pillow でトーンマップ、
 libultrahdr の `ultrahdr_app` で Ultra HDR を生成します。
 
-- ホワイトバランスは RAW の撮影時設定（as-shot）を使用
+- ホワイトバランスは RAW の撮影時設定（as-shot）を使用（`WB_TEMPERATURE` で色温度を指定可能）
+- ノイズ軽減は `NOISE_REDUCTION` で有効化（輝度・色差のエッジ保存型 guided filter）
 - 露出補正は RAW の `ExposureCompensation` を自動適用（`EXPOSURE_EV=auto`）
 - レンズ補正は RAW 内蔵メタデータ優先、無ければ Lensfun にフォールバック
 - 出力は RAW の `DefaultCropOrigin` / `DefaultCropSize` でクロップし、`Orientation` の向きで保存
@@ -13,7 +14,8 @@ libultrahdr の `ultrahdr_app` で Ultra HDR を生成します。
   （向き補正済みのため `Orientation=1`、画像サイズ更新、Sony IDC の ARW 編集履歴は除外）
 - 適用オプションは EXIF `UserComment` に `key=value,key=value,...` 形式で記録
   （`lens_applied` に実際に使われたレンズ補正方式 `none` / `embedded` / `lensfun` を記録。
-  `shadows` / `highlights` / `whites` / `blacks` / `clarity` / `dehaze` も記録）
+  `shadows` / `highlights` / `whites` / `blacks` / `clarity` / `dehaze`、
+  `wb_temperature` / `wb_tint`、`noise_reduction` / `nr_edge` / `nr_color` も記録）
 - ベース JPEG は 4:2:2・品質 95（`JPEG_QUALITY=95`）、ゲインマップは 1/4 スケール・品質 95
 
 ## 主な環境変数
@@ -35,6 +37,11 @@ libultrahdr の `ultrahdr_app` で Ultra HDR を生成します。
 | `BLACKS` | `0` | 黒レベル -100..100。正で黒基準を持ち上げ、負で潰す（リニア RGB への加算オフセット） | ○ |
 | `CLARITY` | `0` | 明瞭度 -100..100。低解像度の log 輝度を使った中周波の局所コントラスト | ○ |
 | `DEHAZE` | `0` | かすみ除去 0..100。暗チャンネルプライアで空気光と透過マップを低解像度推定して除去（0 = オフ） | ○ |
+| `WB_TEMPERATURE` | `auto` | ホワイトバランスの色温度（K）。`auto` は RAW の撮影時設定（as-shot）。数値は 1901..25000（末尾 `K` も可）で darktable の temperature モジュールに反映 | ○ |
+| `WB_TINT` | `1.0` | ホワイトバランスのティント 0.135..2.326（1.0 = 標準）。`WB_TEMPERATURE` に数値を指定したときだけ有効 | ○ |
+| `NOISE_REDUCTION` | `0` | ノイズ軽減の強さ 0..100（0 = オフ）。log 輝度と色差の guided filter で平滑化 | ○ |
+| `NR_EDGE` | `50` | エッジ部のノイズ軽減 0..100（`NOISE_REDUCTION` > 0 のとき有効） | ○ |
+| `NR_COLOR` | `50` | 色ノイズ軽減 0..100（`NOISE_REDUCTION` > 0 のとき有効） | ○ |
 | `LENS_PROFILE` | `auto` | `auto` / `none` / `embedded` / Lensfun レンズ名 | ○ |
 | `LENS_CAMERA` | 空 | レンズ名指定時のカメラ Model 上書き | ○ |
 | `HDR_MAX_NITS` | `auto` | Ultra HDR の HDR 上限（nit）。`auto` はゲインマップ解像度のブロック平均ピーク（最大 RGB）を 1000 nit 単位で切り上げて、さらに +1000 した値（下限 1000・上限 10000）、数値は 203..10000 で固定。HDR10 では `auto` は PQ 上限の 10000 nit まで保持して実際のピーク nit を表示、数値はクリップ上限 | ○ |
@@ -297,15 +304,21 @@ OUTPUT_MODE=srgb MAX_DIM=2048 ./dt-ultrahdr.py input.ARW output_srgb.jpg
 Imaging Edge Desktop で編集した ARW は、RAW 内の SonyIDC 情報と XML に
 露出・コントラスト・シャドウ・黒レベル・明瞭度・色温度などの調整値が残ります。
 `SHADOWS` / `HIGHLIGHTS` / `WHITES` / `BLACKS` / `CLARITY` は Imaging Edge の
-スライダーと同じ -100..100 の向きで指定できます。ホワイトバランスは
-darktable の撮影時設定（as-shot）を使うため、ここでは色温度は上書きしません。
+スライダーと同じ -100..100 の向きで指定できます。ホワイトバランスは既定では
+darktable の撮影時設定（as-shot）を使い、`WB_TEMPERATURE` で色温度（K）を
+指定できます。`WB_TINT` は色温度指定時のティント補正です。
+`NOISE_REDUCTION` / `NR_EDGE` / `NR_COLOR` は Sony のノイズ軽減値
+（NoiseReductionValue / EdgeNoiseReduction / ColorNoiseReduction）に対応する
+0..100 の強さで指定します。
 
 ```sh
 # startrail/DSC02607.ARW の例:
 # Exposure=+1.00 EV, Shadows=-80, Blacks=+80, Clarity=+50
-# 夜空は既定の S カーブだと暗く潰れやすいので CONTRAST=0、彩度は少し上げる
-EXPOSURE_EV=1 CONTRAST=0 SATURATION=1.3 \
+# 色温度 3700K、ノイズ軽減 70（エッジ 50・色 50）
+# 夜空は既定の S カーブだと暗く潰れやすいので CONTRAST=0
+EXPOSURE_EV=1 CONTRAST=0 \
   SHADOWS=-80 BLACKS=80 CLARITY=50 \
+  WB_TEMPERATURE=3700 NOISE_REDUCTION=70 NR_EDGE=50 NR_COLOR=50 \
   ./dt-ultrahdr.py startrail/DSC02607.ARW startrail/DSC02607_ie.jpg
 ```
 
