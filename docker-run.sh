@@ -18,6 +18,7 @@
 ## 例:
 ##   ./docker-run.sh photo.arw out.jpg
 ##   OUTPUT_MODE=srgb MAX_DIM=2048 ./docker-run.sh photo.arw out.jpg
+##   OUTPUT_MODE=hdr10 ./docker-run.sh photo.dng frame_0001.png
 ##   DT_DISK_TMP=1 ./docker-run.sh photo.arw out.jpg
 ##   DT_IMAGE=ureo/dt-ultrahdr ./docker-run.sh photo.arw out.jpg
 

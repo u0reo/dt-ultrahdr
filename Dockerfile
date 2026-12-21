@@ -40,7 +40,7 @@ RUN tar -xzf /tmp/libultrahdr.tar.gz --strip-components=1 \
 FROM alpine:${ALPINE_VERSION}
 
 LABEL org.opencontainers.image.title="dt-ultrahdr" \
-      org.opencontainers.image.description="RAW (Sony ARW etc.) to Ultra HDR / sRGB JPEG converter"
+      org.opencontainers.image.description="RAW (Sony ARW etc.) to Ultra HDR / sRGB / HDR10 PNG converter"
 
 RUN apk add --no-cache \
         darktable \

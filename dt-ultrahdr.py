@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# dt-ultrahdr.py - RAW (Sony ARW など) -> Ultra HDR JPEG / sRGB JPEG
+# dt-ultrahdr.py - RAW (Sony ARW など) -> Ultra HDR JPEG / sRGB JPEG / HDR10 PNG
 #
 # dt-ultrahdr.sh の単一ファイル Python 版。shell は使わず、darktable-cli と
 # ultrahdr_app だけを外部コマンドとして呼び出す。
@@ -9,7 +9,7 @@
 #                  リニア Display P3 の PFM を出力)
 #   -> 露出補正、ローカルトーン補正、彩度、S カーブ、
 #      SDR 用の有理関数ハイライトショルダー、PQ RGBA1010102 の HDR raw、
-#      SDR ベース JPEG を生成
+#      SDR ベース JPEG、HDR10 用 16bit PQ / BT.2020 PNG を生成
 #   -> libultrahdr の ultrahdr_app (JPEG + ゲインマップ + ISO 21496-1 / hdrgm)
 #
 # 必要なもの: darktable-cli、python3 (numpy + Pillow)、
@@ -24,9 +24,11 @@ import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 from types import SimpleNamespace
 
 try:
@@ -312,9 +314,9 @@ def log(verbose: bool, *args) -> None:
 
 def usage() -> str:
     return """使い方:
-  dt-ultrahdr.py [環境変数=値 ...] 入力.ARW 出力.jpg
+  dt-ultrahdr.py [環境変数=値 ...] 入力.ARW 出力.jpg|出力.png
 
-1回の実行につき、配布用 JPEG を1枚生成します:
+1回の実行につき、配布用 JPEG または HDR10 用 PNG を1枚生成します:
   OUTPUT_MODE=ultrahdr (既定): Display P3 の Ultra HDR JPEG
       (SDR ベース画像 + ゲインマップ、ISO 21496-1 / hdrgm)。
       S26 Ultra、vivo X Fold3、Android 14 Google TV、PC の
@@ -322,6 +324,10 @@ def usage() -> str:
   OUTPUT_MODE=srgb: ゲインマップなしの SDR sRGB JPEG。
       同じトーンマップ結果から変換します (Instagram など、
       再エンコードや広色域メタデータ除去を行うサービス向け)。
+  OUTPUT_MODE=hdr10: HDR10 動画用の 16bit PQ / BT.2020 RGB PNG。
+      ffmpeg などで H.265 (Main 10) の HDR10 MP4 にエンコードする
+      連番フレーム向け。EXIF は付与せず、適用オプションを PNG の
+      Comment (tEXt) に記録します。PNG は cICP チャンクを含みます。
 
 ホワイトバランスは RAW の撮影時設定 (as-shot) を使用します。
 出力は RAW の DefaultCropOrigin/Size に従ってクロップし、EXIF Orientation の
@@ -360,7 +366,10 @@ def usage() -> str:
   HDR_MAX_NITS=auto      Ultra HDR の HDR 上限 (nit)。auto はゲインマップ
                          解像度のブロック平均ピーク (最大 RGB) を 1000 nit
                          単位で切り上げて、さらに +1000 した値
-                         (下限 1000、上限 10000)。数値で固定 (203..10000)
+                         (下限 1000、上限 10000)。数値で固定 (203..10000)。
+                         HDR10 では auto は PQ 上限の 10000 nit まで保持し、
+                         実際のピーク nit を結果に表示します。数値で固定した
+                         場合はその値をクリップ上限にします。
   MAX_DIM=0              出力長辺の最大ピクセル数。0 = 元サイズ
   JPEG_QUALITY=95        ベース SDR JPEG の品質 1..100
   GAINMAP_QUALITY=95     ゲインマップ JPEG の品質 1..100
@@ -379,6 +388,7 @@ def usage() -> str:
   ./dt-ultrahdr.py photo.arw photo.uhdr.jpg
   EXPOSURE_EV=-0.7 LOCAL_TONE_STRENGTH=0.2 ./dt-ultrahdr.py photo.arw out.jpg
   OUTPUT_MODE=srgb ./dt-ultrahdr.py photo.arw photo_instagram.jpg
+  OUTPUT_MODE=hdr10 ./dt-ultrahdr.py photo.arw frame_0001.png
   LENS_PROFILE=none ./dt-ultrahdr.py photo.arw out.jpg
   LENS_PROFILE=embedded ./dt-ultrahdr.py sigma14.arw out.jpg
   LENS_PROFILE="E 28-200mm F2.8-5.6 A071" ./dt-ultrahdr.py photo.arw out.jpg
@@ -582,6 +592,82 @@ def srgb_oetf(v):
         np.float32(12.92) * v,
         np.float32(1.055) * np.power(v, np.float32(1.0 / 2.4)) - np.float32(0.055),
     )
+
+
+class Png16Writer:
+    """16bit RGB PNG を上から行順にチャンク単位で書き出す。
+
+    Pillow は 16bit RGB PNG の書き出しに対応していないため、zlib と
+    PNG チャンクを直接扱う。色情報として cICP (BT.2020 / PQ / RGB / full)
+    を付与し、必要なら Comment (tEXt) も書き込む。
+    """
+
+    _SIGNATURE = b"\x89PNG\r\n\x1a\n"
+    _IDAT_LIMIT = 1 << 20
+
+    def __init__(self, path, width, height):
+        self.width = width
+        self.height = height
+        self.rows_written = 0
+        self.finished = False
+        self.f = open(path, "wb")
+        self._idat = bytearray()
+        self._zlib = zlib.compressobj(6)
+        self.f.write(self._SIGNATURE)
+        # IHDR: 16bit, color type 2 (truecolor RGB), compression/filter/interlace 0
+        self._write_chunk(
+            b"IHDR", struct.pack(">IIBBBBB", width, height, 16, 2, 0, 0, 0))
+        # cICP: BT.2020 primaries (9), PQ transfer (16), RGB matrix (0),
+        # full range (1)
+        self._write_chunk(b"cICP", bytes((9, 16, 0, 1)))
+
+    def _write_chunk(self, tag, data):
+        self.f.write(struct.pack(">I", len(data)))
+        self.f.write(tag)
+        self.f.write(data)
+        self.f.write(struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff))
+
+    def _emit(self, data, final=False):
+        self._idat.extend(data)
+        while len(self._idat) >= self._IDAT_LIMIT:
+            self._write_chunk(b"IDAT", bytes(self._idat[:self._IDAT_LIMIT]))
+            del self._idat[:self._IDAT_LIMIT]
+        if final and self._idat:
+            self._write_chunk(b"IDAT", bytes(self._idat))
+            self._idat.clear()
+
+    def write_rows(self, rgb16):
+        rgb16 = np.asarray(rgb16)
+        nrows = rgb16.shape[0]
+        if rgb16.shape != (nrows, self.width, 3):
+            raise ValueError("PNG の行サイズが不正です: %r" % (rgb16.shape,))
+        big = np.ascontiguousarray(rgb16, dtype=">u2")
+        packed = big.view(np.uint8).reshape(nrows, self.width * 6)
+        raw = np.empty((nrows, 1 + self.width * 6), dtype=np.uint8)
+        raw[:, 0] = 0  # filter type: None
+        raw[:, 1:] = packed
+        self._emit(self._zlib.compress(raw.tobytes()))
+        self.rows_written += nrows
+        del big, packed, raw
+
+    def finish(self, comment=None):
+        if self.rows_written != self.height:
+            raise ValueError("PNG の行数が足りません: %d / %d"
+                             % (self.rows_written, self.height))
+        self._emit(self._zlib.flush(), final=True)
+        if comment:
+            self._write_chunk(
+                b"tEXt", b"Comment\x00" + comment.encode("latin-1", "replace"))
+        self._write_chunk(b"IEND", b"")
+        self.f.close()
+        self.finished = True
+
+    def close(self):
+        if not self.finished:
+            try:
+                self.f.close()
+            finally:
+                self.finished = True
 
 
 def _parse_pair(value):
@@ -843,8 +929,10 @@ def process(args):
         hdr_peak_nits = 0.0
         hdr_raw_peak_nits = 0.0
 
-        out8 = np.empty((CH, CW, 3), dtype=np.uint8)
+        is_hdr10 = args.mode == "hdr10"
+        out8 = None if is_hdr10 else np.empty((CH, CW, 3), dtype=np.uint8)
         hdr_f = open(args.out_hdr, "wb") if args.mode == "ultrahdr" else None
+        png_w = Png16Writer(args.out_hdr10, CW, CH) if is_hdr10 else None
         try:
             for oy0 in range(0, CH, chunk_rows):
                 oy1 = min(CH, oy0 + chunk_rows)
@@ -886,6 +974,39 @@ def process(args):
                                  curve_pivot
                                  + (np.float32(1.0) - curve_pivot) * hi)
                     del c, a, b, curve_pivot, lo, hi
+
+                # ---- HDR10 側: リニア Display P3 -> リニア BT.2020 に変換し、
+                # 絶対輝度 (SDR 白 = 203 nit) にして PQ 符号化 (16bit RGB)。
+                # Display P3 の色域外は BT.2020 変換で負になり得るので 0 でクリップ。
+                if png_w is not None:
+                    r = X[..., 0]
+                    g = X[..., 1]
+                    b = X[..., 2]
+                    conv = np.empty_like(X)
+                    conv[..., 0] = (np.float32(0.75383303) * r
+                                    + np.float32(0.19859737) * g
+                                    + np.float32(0.04756960) * b)
+                    conv[..., 1] = (np.float32(0.04574385) * r
+                                    + np.float32(0.94177722) * g
+                                    + np.float32(0.01247893) * b)
+                    conv[..., 2] = (np.float32(-0.00121034) * r
+                                    + np.float32(0.01760172) * g
+                                    + np.float32(0.98360862) * b)
+                    np.maximum(conv, np.float32(0.0), out=conv)
+                    nits = conv * sdr_white_nits
+                    np.clip(nits, np.float32(0.0), hdr_max, out=nits)
+                    peak = float(nits.max())
+                    if peak > hdr_peak_nits:
+                        hdr_peak_nits = peak
+                    nits *= np.float32(1.0 / 10000.0)
+                    pq = pq_oetf(nits)
+                    codes16 = np.floor(
+                        pq * np.float32(65535.0) + np.float32(0.5))
+                    np.clip(codes16, np.float32(0.0), np.float32(65535.0),
+                            out=codes16)
+                    png_w.write_rows(codes16.astype(np.uint16))
+                    del r, g, b, conv, nits, pq, codes16, X
+                    continue
 
                 # ---- HDR 側: 絶対輝度 (SDR 白 = 203 nit) に直し、
                 # HDR_MAX_NITS でクリップして PQ に符号化 (RGBA1010102)。
@@ -958,11 +1079,20 @@ def process(args):
                     srgb * np.float32(255.0) + np.float32(0.5)
                 ).astype(np.uint8)
                 del X, disp, srgb
+            if png_w is not None:
+                png_w.finish(getattr(args, "comment", None))
         finally:
             if hdr_f is not None:
                 hdr_f.close()
+            if png_w is not None and not png_w.finished:
+                png_w.close()
 
         del base
+
+        if is_hdr10:
+            log(verbose, "保存しました %s (%dx%d, HDR10 PNG, ピーク=%.1f nit)"
+                % (args.out_hdr10, CW, CH, hdr_peak_nits))
+            return CW, CH, hdr_peak_nits
 
         with open(args.icc, "rb") as f:
             icc = f.read()
@@ -1037,9 +1167,9 @@ def main(argv=None):
     if not (1 <= threads <= 1024):
         die("THREADS は [1, 1024] の整数で指定してください (指定値: %s)" % threads_raw)
 
-    if output_mode not in ("ultrahdr", "srgb"):
-        die("OUTPUT_MODE は 'ultrahdr' または 'srgb' を指定してください (指定値: %s)"
-            % output_mode)
+    if output_mode not in ("ultrahdr", "srgb", "hdr10"):
+        die("OUTPUT_MODE は 'ultrahdr'、'srgb'、'hdr10' を指定してください "
+            "(指定値: %s)" % output_mode)
     if not os.path.isfile(input_path):
         die("入力ファイルが見つかりません: %s" % input_path)
     if os.path.abspath(input_path) == os.path.abspath(output_path):
@@ -1196,11 +1326,20 @@ def main(argv=None):
         base_icc = test_p3_icc if output_mode == "ultrahdr" else small_srgb_icc
         base_jpg = os.path.join(tmp, "base.jpg")
         hdr_raw = os.path.join(tmp, "hdr.raw")
+        hdr10_png = os.path.join(tmp, "hdr10.png")
+        png_comment = None
+        if output_mode == "hdr10":
+            png_comment = build_params_comment(
+                output_mode, ev, local_tone, contrast, saturation, lens_profile,
+                lens_camera, hdr_max_nits, max_dim, jpeg_quality,
+                gainmap_quality, gainmap_scale,
+                hdr_auto=hdr_auto, hdr_effective_nits=None)
         if verbose:
             log(True, "トーンマップ (EV=%s, ローカルトーン=%s, コントラスト=%s, 彩度=%s, 出力=%s)"
                 % (ev, local_tone, contrast, saturation, output_mode))
         args = SimpleNamespace(
             pfm=scene_pfm, out_sdr=base_jpg, out_hdr=hdr_raw,
+            out_hdr10=hdr10_png, comment=png_comment,
             mode=output_mode, ev=ev, local_tone=local_tone, contrast=contrast,
             saturation=saturation, hdr_max=hdr_max_nits,
             hdr_auto=hdr_auto,
@@ -1234,27 +1373,40 @@ def main(argv=None):
             encode_ultrahdr(
                 ultrahdr_app, hdr_raw, base_jpg, W, H, gainmap_scale,
                 gainmap_quality, hdr_effective_nits, final_jpg, tmp, verbose)
+            final_file = final_jpg
+        elif output_mode == "hdr10":
+            if not os.path.exists(hdr10_png) or not os.path.getsize(hdr10_png):
+                die("プロセッサが HDR10 PNG を作成しませんでした")
+            log(verbose, "HDR10 ピーク %.1f nit" % hdr_peak_nits)
+            final_file = hdr10_png
         else:
             if not os.path.getsize(base_jpg):
                 die("プロセッサが出力 JPEG を作成しませんでした")
-            final_jpg = base_jpg
+            final_file = base_jpg
 
-        comment = build_params_comment(
-            output_mode, ev, local_tone, contrast, saturation, lens_profile,
-            lens_camera, hdr_max_nits, max_dim, jpeg_quality,
-            gainmap_quality, gainmap_scale,
-            hdr_auto=hdr_auto, hdr_effective_nits=hdr_effective_nits)
-        copy_exif(input_path, final_jpg, W, H, verbose, comment,
-                  exiftool_config)
+        if output_mode != "hdr10":
+            comment = build_params_comment(
+                output_mode, ev, local_tone, contrast, saturation, lens_profile,
+                lens_camera, hdr_max_nits, max_dim, jpeg_quality,
+                gainmap_quality, gainmap_scale,
+                hdr_auto=hdr_auto, hdr_effective_nits=hdr_effective_nits)
+            copy_exif(input_path, final_file, W, H, verbose, comment,
+                      exiftool_config)
 
         if os.path.exists(output_path):
             os.remove(output_path)
-        shutil.move(final_jpg, output_path)
+        shutil.move(final_file, output_path)
 
         if output_mode == "ultrahdr":
             print("%s を書き出しました (%dx%d, Ultra HDR JPEG, Display P3, "
                   "EV=%s, ローカルトーン=%s, コントラスト=%s, 彩度=%s, レンズ=%s)"
                   % (output_path, W, H, ev, local_tone, contrast, saturation, lens_profile))
+        elif output_mode == "hdr10":
+            print("%s を書き出しました (%dx%d, HDR10 PNG (PQ/BT.2020, 16bit RGB), "
+                  "ピーク=%.1f nit, EV=%s, ローカルトーン=%s, コントラスト=%s, "
+                  "彩度=%s, レンズ=%s)"
+                  % (output_path, W, H, hdr_peak_nits, ev, local_tone,
+                     contrast, saturation, lens_profile))
         else:
             print("%s を書き出しました (%dx%d, sRGB SDR JPEG, "
                   "EV=%s, ローカルトーン=%s, コントラスト=%s, 彩度=%s, レンズ=%s)"

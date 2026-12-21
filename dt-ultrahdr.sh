@@ -1,12 +1,12 @@
 #!/bin/sh
-# dt-ultrahdr.sh - RAW (Sony ARW など) -> Ultra HDR JPEG / sRGB JPEG
+# dt-ultrahdr.sh - RAW (Sony ARW など) -> Ultra HDR JPEG / sRGB JPEG / HDR10 PNG
 #
 # 処理の流れ:
 #   darktable-cli (最小構成のシーンリニア現像、Lensfun または内蔵補正、
 #                  リニア Display P3 の PFM を出力)
 #   -> 埋め込み Python/numpy: 露出補正、ローカルトーン補正、
 #      SDR 用の有理関数ハイライトショルダー、PQ RGBA1010102 の HDR raw、
-#      SDR ベース JPEG を生成
+#      SDR ベース JPEG、HDR10 用 16bit PQ / BT.2020 PNG を生成
 #   -> libultrahdr の ultrahdr_app (JPEG + ゲインマップ + ISO 21496-1 / hdrgm)
 #
 # POSIX /bin/sh (dash 互換)。CPU のみ使用。
@@ -38,9 +38,9 @@ trap 'exit 143' TERM
 usage() {
   cat <<'EOF'
 使い方:
-  dt-ultrahdr.sh [環境変数=値 ...] 入力.ARW 出力.jpg
+  dt-ultrahdr.sh [環境変数=値 ...] 入力.ARW 出力.jpg|出力.png
 
-1回の実行につき、配布用 JPEG を1枚生成します:
+1回の実行につき、配布用 JPEG または HDR10 用 PNG を1枚生成します:
   OUTPUT_MODE=ultrahdr (既定): Display P3 の Ultra HDR JPEG
       (SDR ベース画像 + ゲインマップ、ISO 21496-1 / hdrgm)。
       S26 Ultra、vivo X Fold3、Android 14 Google TV、PC の
@@ -48,6 +48,10 @@ usage() {
   OUTPUT_MODE=srgb: ゲインマップなしの SDR sRGB JPEG。
       同じトーンマップ結果から変換します (Instagram など、
       再エンコードや広色域メタデータ除去を行うサービス向け)。
+  OUTPUT_MODE=hdr10: HDR10 動画用の 16bit PQ / BT.2020 RGB PNG。
+      ffmpeg などで H.265 (Main 10) の HDR10 MP4 にエンコードする
+      連番フレーム向け。EXIF は付与せず、適用オプションを PNG の
+      Comment (tEXt) に記録します。PNG は cICP チャンクを含みます。
 
 ホワイトバランスは RAW の撮影時設定 (as-shot) を使用します。
 出力は RAW の DefaultCropOrigin/Size に従ってクロップし、EXIF Orientation の
@@ -84,8 +88,13 @@ usage() {
                                 必要。RAW の一時コピーの LensModel を書き換えて検索)
   LENS_CAMERA=           LENS_PROFILE をレンズ名で指定した際のカメラ
                          Model 上書き (例: ILCE-7M3)。exiftool を使用。
-  HDR_MAX_NITS=1000      ゲインマップの HDR 上限 (nit)、203..10000
-                         (Ultra HDR の目標表示ピークも兼ねる)
+  HDR_MAX_NITS=auto      Ultra HDR の HDR 上限 (nit)。auto はゲインマップ
+                         解像度のブロック平均ピーク (最大 RGB) を 1000 nit
+                         単位で切り上げて、さらに +1000 した値
+                         (下限 1000、上限 10000)。数値で固定 (203..10000)。
+                         HDR10 では auto は PQ 上限の 10000 nit まで保持し、
+                         実際のピーク nit を結果に表示します。数値で固定した
+                         場合はその値をクリップ上限にします。
   MAX_DIM=0              出力長辺の最大ピクセル数。0 = 元サイズ
   JPEG_QUALITY=95        ベース SDR JPEG の品質 1..100
   GAINMAP_QUALITY=95     ゲインマップ JPEG の品質 1..100
@@ -111,6 +120,7 @@ usage() {
   ./dt-ultrahdr.sh photo.arw photo.uhdr.jpg
   EXPOSURE_EV=-0.7 LOCAL_TONE_STRENGTH=0.2 ./dt-ultrahdr.sh photo.arw out.jpg
   OUTPUT_MODE=srgb ./dt-ultrahdr.sh photo.arw photo_instagram.jpg
+  OUTPUT_MODE=hdr10 ./dt-ultrahdr.sh photo.arw frame_0001.png
   LENS_PROFILE=none ./dt-ultrahdr.sh photo.arw out.jpg
   LENS_PROFILE=embedded ./dt-ultrahdr.sh sigma14.arw out.jpg
   LENS_PROFILE="E 28-200mm F2.8-5.6 A071" ./dt-ultrahdr.sh photo.arw out.jpg
@@ -175,7 +185,7 @@ SATURATION=${SATURATION:-1.0}
 LENS_PROFILE=${LENS_PROFILE:-auto}
 LENS_CAMERA=${LENS_CAMERA:-}
 OUTPUT_MODE=${OUTPUT_MODE:-ultrahdr}
-HDR_MAX_NITS=${HDR_MAX_NITS:-1000}
+HDR_MAX_NITS=${HDR_MAX_NITS:-auto}
 GAINMAP_SCALE=${GAINMAP_SCALE:-4}
 JPEG_QUALITY=${JPEG_QUALITY:-95}
 GAINMAP_QUALITY=${GAINMAP_QUALITY:-95}
@@ -214,7 +224,17 @@ validate_range EXPOSURE_EV "$EXPOSURE_EV" -10 10
 validate_range LOCAL_TONE_STRENGTH "$LOCAL_TONE_STRENGTH" 0 1
 validate_range CONTRAST "$CONTRAST" 0 2
 validate_range SATURATION "$SATURATION" 0 2
-validate_range HDR_MAX_NITS "$HDR_MAX_NITS" 203 10000
+HDR_AUTO=0
+case "$HDR_MAX_NITS" in
+  auto|AUTO|Auto)
+    HDR_AUTO=1
+    HDR_MAX_NITS_PY=10000
+    ;;
+  *)
+    validate_range HDR_MAX_NITS "$HDR_MAX_NITS" 203 10000
+    HDR_MAX_NITS_PY=$HDR_MAX_NITS
+    ;;
+esac
 validate_int GAINMAP_SCALE "$GAINMAP_SCALE" 1 128
 validate_int JPEG_QUALITY "$JPEG_QUALITY" 1 100
 validate_int GAINMAP_QUALITY "$GAINMAP_QUALITY" 1 100
@@ -222,8 +242,8 @@ validate_int MAX_DIM "$MAX_DIM" 0 100000
 validate_int THREADS "$THREADS" 1 1024
 
 case "$OUTPUT_MODE" in
-  ultrahdr|srgb) ;;
-  *) die "OUTPUT_MODE は 'ultrahdr' または 'srgb' を指定してください (指定値: $OUTPUT_MODE)" ;;
+  ultrahdr|srgb|hdr10) ;;
+  *) die "OUTPUT_MODE は 'ultrahdr'、'srgb'、'hdr10' を指定してください (指定値: $OUTPUT_MODE)" ;;
 esac
 case "$KEEP_TEMP" in 0|1) ;; *) die "KEEP_TEMP は 0 または 1 を指定してください (指定値: $KEEP_TEMP)" ;; esac
 case "$VERBOSE" in 0|1) ;; *) die "VERBOSE は 0 または 1 を指定してください (指定値: $VERBOSE)" ;; esac
@@ -624,12 +644,14 @@ if ! python3 - \
   --input "$INPUT" \
   --out-sdr "$TMP/base.jpg" \
   --out-hdr "$TMP/hdr.raw" \
+  --out-hdr10 "$TMP/hdr10.png" \
   --mode "$OUTPUT_MODE" \
   --ev "$EXPOSURE_EV" \
   --local-tone "$LOCAL_TONE_STRENGTH" \
   --contrast "$CONTRAST" \
   --saturation "$SATURATION" \
-  --hdr-max "$HDR_MAX_NITS" \
+  --hdr-max "$HDR_MAX_NITS_PY" \
+  --hdr-auto "$HDR_AUTO" \
   --quality "$JPEG_QUALITY" \
   --lens-profile "$LENS_PROFILE" \
   --lens-camera "$LENS_CAMERA" \
@@ -638,6 +660,7 @@ if ! python3 - \
   --gainmap-scale "$GAINMAP_SCALE" \
   --icc "$BASE_ICC" \
   --dims "$TMP/dims" \
+  --meta-out "$TMP/meta" \
   --comment-out "$TMP/exif_comment.txt" \
   --verbose "$VERBOSE" <<'PYEOF'
 import argparse
@@ -645,8 +668,10 @@ import json
 import math
 import os
 import shutil
+import struct
 import subprocess
 import sys
+import zlib
 
 import numpy as np
 from PIL import Image
@@ -751,6 +776,19 @@ def pq_oetf(v):
     return np.power((c1 + c2 * p) / (np.float32(1.0) + c3 * p), m2)
 
 
+def pq_eotf(v):
+    """PQ 符号値 (0..1) を 10000 nit = 1.0 の相対輝度に戻す。"""
+    v = np.clip(v, np.float32(0.0), np.float32(1.0))
+    m1 = np.float32(2610.0 / 16384.0)
+    m2 = np.float32(2523.0 / 4096.0 * 128.0)
+    c1 = np.float32(3424.0 / 4096.0)
+    c2 = np.float32(2413.0 / 4096.0 * 32.0)
+    c3 = np.float32(2392.0 / 4096.0 * 32.0)
+    p = np.power(v, np.float32(1.0) / m2)
+    return np.power(np.maximum(p - c1, np.float32(0.0))
+                    / (c2 - c3 * p), np.float32(1.0 / m1))
+
+
 def srgb_oetf(v):
     v = np.clip(v, np.float32(0.0), np.float32(1.0))
     return np.where(
@@ -758,6 +796,84 @@ def srgb_oetf(v):
         np.float32(12.92) * v,
         np.float32(1.055) * np.power(v, np.float32(1.0 / 2.4)) - np.float32(0.055),
     )
+
+
+def resolve_auto_nits(peak_nits):
+    """写真の実効ピーク輝度から Ultra HDR のターゲット表示ピークを決める。"""
+    if not math.isfinite(peak_nits) or peak_nits <= 0.0:
+        return 1000.0
+    value = math.ceil(peak_nits / 1000.0) * 1000.0 + 1000.0
+    return min(10000.0, max(1000.0, value))
+
+
+class Png16Writer:
+    """16bit RGB PNG を上から行順にチャンク単位で書き出す。"""
+
+    _SIGNATURE = b'\x89PNG\r\n\x1a\n'
+    _IDAT_LIMIT = 1 << 20
+
+    def __init__(self, path, width, height):
+        self.width = width
+        self.height = height
+        self.rows_written = 0
+        self.finished = False
+        self.f = open(path, 'wb')
+        self._idat = bytearray()
+        self._zlib = zlib.compressobj(6)
+        self.f.write(self._SIGNATURE)
+        self._write_chunk(
+            b'IHDR', struct.pack('>IIBBBBB', width, height, 16, 2, 0, 0, 0))
+        # cICP: BT.2020 primaries (9), PQ transfer (16), RGB matrix (0),
+        # full range (1)
+        self._write_chunk(b'cICP', bytes((9, 16, 0, 1)))
+
+    def _write_chunk(self, tag, data):
+        self.f.write(struct.pack('>I', len(data)))
+        self.f.write(tag)
+        self.f.write(data)
+        self.f.write(struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff))
+
+    def _emit(self, data, final=False):
+        self._idat.extend(data)
+        while len(self._idat) >= self._IDAT_LIMIT:
+            self._write_chunk(b'IDAT', bytes(self._idat[:self._IDAT_LIMIT]))
+            del self._idat[:self._IDAT_LIMIT]
+        if final and self._idat:
+            self._write_chunk(b'IDAT', bytes(self._idat))
+            self._idat.clear()
+
+    def write_rows(self, rgb16):
+        rgb16 = np.asarray(rgb16)
+        nrows = rgb16.shape[0]
+        if rgb16.shape != (nrows, self.width, 3):
+            raise ValueError('PNG の行サイズが不正です: %r' % (rgb16.shape,))
+        big = np.ascontiguousarray(rgb16, dtype='>u2')
+        packed = big.view(np.uint8).reshape(nrows, self.width * 6)
+        raw = np.empty((nrows, 1 + self.width * 6), dtype=np.uint8)
+        raw[:, 0] = 0
+        raw[:, 1:] = packed
+        self._emit(self._zlib.compress(raw.tobytes()))
+        self.rows_written += nrows
+        del big, packed, raw
+
+    def finish(self, comment=None):
+        if self.rows_written != self.height:
+            raise ValueError('PNG の行数が足りません: %d / %d' % (
+                self.rows_written, self.height))
+        self._emit(self._zlib.flush(), final=True)
+        if comment:
+            self._write_chunk(
+                b'tEXt', b'Comment\x00' + comment.encode('latin-1', 'replace'))
+        self._write_chunk(b'IEND', b'')
+        self.f.close()
+        self.finished = True
+
+    def close(self):
+        if not self.finished:
+            try:
+                self.f.close()
+            finally:
+                self.finished = True
 
 
 def _parse_pair(value):
@@ -858,8 +974,12 @@ def get_crop_rect(input_path, W, H, verbose=False):
 
 def build_params_comment(output_mode, ev, local_tone, contrast, saturation,
                          lens_profile, lens_camera, hdr_max_nits, max_dim,
-                         jpeg_quality, gainmap_quality, gainmap_scale):
-    """出力 JPEG の EXIF UserComment に記録する適用オプション (key=value,...)。"""
+                         jpeg_quality, gainmap_quality, gainmap_scale,
+                         hdr_auto=False, hdr_effective_nits=None):
+    """出力 JPEG/PNG に記録する適用オプション (key=value,...)。"""
+    hdr_params = [('hdr_max_nits', 'auto' if hdr_auto else float(hdr_max_nits))]
+    if hdr_auto and hdr_effective_nits is not None:
+        hdr_params.append(('hdr_max_nits_effective', float(hdr_effective_nits)))
     params = [
         ('tool', 'dt-ultrahdr'),
         ('format', 1),
@@ -870,7 +990,7 @@ def build_params_comment(output_mode, ev, local_tone, contrast, saturation,
         ('saturation', float(saturation)),
         ('lens_profile', lens_profile),
         ('lens_camera', lens_camera),
-        ('hdr_max_nits', float(hdr_max_nits)),
+        *hdr_params,
         ('max_dim', int(max_dim)),
         ('jpeg_quality', int(jpeg_quality)),
         ('gainmap_quality', int(gainmap_quality)),
@@ -894,7 +1014,12 @@ def process(args):
         ev_scale = np.float32(2.0 ** args.ev)
         pivot = np.float32(math.log2(0.18))
         eps = np.float32(1e-4)
+        hdr_auto = bool(getattr(args, 'hdr_auto', False))
+        gainmap_scale = int(getattr(args, 'gainmap_scale', 1))
         chunk_rows = 128
+        if hdr_auto and gainmap_scale > 1:
+            # ゲインマップのブロック境界とチャンク境界を揃える
+            chunk_rows = ((chunk_rows + gainmap_scale - 1) // gainmap_scale) * gainmap_scale
         luma_r = np.float32(0.22897456)   # Display P3 D65 の輝度係数
         luma_g = np.float32(0.69173852)
         luma_b = np.float32(0.07928691)
@@ -936,9 +1061,13 @@ def process(args):
         sdr_knee = np.float32(0.70)
         hdr_max = np.float32(args.hdr_max)
         sdr_white_nits = np.float32(203.0)
+        hdr_peak_nits = 0.0
+        hdr_raw_peak_nits = 0.0
 
-        out8 = np.empty((CH, CW, 3), dtype=np.uint8)
+        is_hdr10 = args.mode == 'hdr10'
+        out8 = None if is_hdr10 else np.empty((CH, CW, 3), dtype=np.uint8)
         hdr_f = open(args.out_hdr, 'wb') if args.mode == 'ultrahdr' else None
+        png_w = Png16Writer(args.out_hdr10, CW, CH) if is_hdr10 else None
         try:
             for oy0 in range(0, CH, chunk_rows):
                 oy1 = min(CH, oy0 + chunk_rows)
@@ -985,16 +1114,72 @@ def process(args):
                                  + (np.float32(1.0) - curve_pivot) * hi)
                     del c, a, b, curve_pivot, lo, hi
 
+                # ---- HDR10 側: リニア Display P3 -> リニア BT.2020 に変換し、
+                # 絶対輝度 (SDR 白 = 203 nit) にして PQ 符号化 (16bit RGB)。
+                if png_w is not None:
+                    r = X[..., 0]
+                    g = X[..., 1]
+                    b = X[..., 2]
+                    conv = np.empty_like(X)
+                    conv[..., 0] = (np.float32(0.75383303) * r
+                                    + np.float32(0.19859737) * g
+                                    + np.float32(0.04756960) * b)
+                    conv[..., 1] = (np.float32(0.04574385) * r
+                                    + np.float32(0.94177722) * g
+                                    + np.float32(0.01247893) * b)
+                    conv[..., 2] = (np.float32(-0.00121034) * r
+                                    + np.float32(0.01760172) * g
+                                    + np.float32(0.98360862) * b)
+                    np.maximum(conv, np.float32(0.0), out=conv)
+                    nits = conv * sdr_white_nits
+                    np.clip(nits, np.float32(0.0), hdr_max, out=nits)
+                    peak = float(nits.max())
+                    if peak > hdr_peak_nits:
+                        hdr_peak_nits = peak
+                    nits *= np.float32(1.0 / 10000.0)
+                    pq = pq_oetf(nits)
+                    codes16 = np.floor(
+                        pq * np.float32(65535.0) + np.float32(0.5))
+                    np.clip(codes16, np.float32(0.0), np.float32(65535.0),
+                            out=codes16)
+                    png_w.write_rows(codes16.astype(np.uint16))
+                    del r, g, b, conv, nits, pq, codes16, X
+                    continue
+
                 # ---- HDR 側: 絶対輝度 (SDR 白 = 203 nit) に直し、
                 # HDR_MAX_NITS でクリップして PQ に符号化 (RGBA1010102)。
                 # 10000 nit を 1.0 とする相対値で PQ OETF に入力する。
                 if hdr_f is not None:
                     nits = X * sdr_white_nits
                     np.clip(nits, np.float32(0.0), hdr_max, out=nits)
+                    if hdr_auto and gainmap_scale <= 1:
+                        peak = float(nits.max())
+                        if peak > hdr_peak_nits:
+                            hdr_peak_nits = peak
                     nits *= np.float32(1.0 / 10000.0)
                     pq = pq_oetf(nits)
                     codes = np.floor(pq * np.float32(1023.0) + np.float32(0.5))
                     np.clip(codes, np.float32(0.0), np.float32(1023.0), out=codes)
+                    if hdr_auto:
+                        raw_peak = float(nits.max()) * 10000.0
+                        if raw_peak > hdr_raw_peak_nits:
+                            hdr_raw_peak_nits = raw_peak
+                    if hdr_auto and gainmap_scale > 1:
+                        # ultrahdr_app はゲインマップを scale x scale の
+                        # 平均値から作るため、同じブロック平均で実効ピークを測る。
+                        rows = codes.shape[0]
+                        br = (rows // gainmap_scale) * gainmap_scale
+                        bc = (CW // gainmap_scale) * gainmap_scale
+                        if br > 0 and bc > 0:
+                            block = codes[:br, :bc, :].reshape(
+                                br // gainmap_scale, gainmap_scale,
+                                bc // gainmap_scale, gainmap_scale, 3).mean(axis=(1, 3))
+                            block_nits = pq_eotf(block * np.float32(1.0 / 1023.0)) \
+                                * np.float32(10000.0)
+                            peak = float(block_nits.max())
+                            if peak > hdr_peak_nits:
+                                hdr_peak_nits = peak
+                            del block, block_nits
                     codes = codes.astype(np.uint32)
                     packed = (
                         codes[..., 0]
@@ -1037,11 +1222,20 @@ def process(args):
                     srgb * np.float32(255.0) + np.float32(0.5)
                 ).astype(np.uint8)
                 del X, disp, srgb
+            if png_w is not None:
+                png_w.finish(getattr(args, 'comment', None))
         finally:
             if hdr_f is not None:
                 hdr_f.close()
+            if png_w is not None and not png_w.finished:
+                png_w.close()
 
         del base
+
+        if is_hdr10:
+            log(verbose, '保存しました %s (%dx%d, HDR10 PNG, ピーク=%.1f nit)' % (
+                args.out_hdr10, CW, CH, hdr_peak_nits))
+            return CW, CH, hdr_peak_nits
 
         with open(args.icc, 'rb') as f:
             icc = f.read()
@@ -1056,10 +1250,11 @@ def process(args):
             optimize=False,
         )
         del out8
-        with open(args.dims, 'w') as f:
-            f.write('%d %d\n' % (CW, CH))
         log(verbose, '保存しました %s (%dx%d, 品質=%d, %s)' % (
             args.out_sdr, CW, CH, args.quality, args.mode))
+        if hdr_auto and hdr_peak_nits <= 0.0:
+            hdr_peak_nits = hdr_raw_peak_nits
+        return CW, CH, hdr_peak_nits
     finally:
         pfm.close()
 
@@ -1070,12 +1265,14 @@ def main():
     ap.add_argument('--input', dest='input_path', default=None)
     ap.add_argument('--out-sdr', required=True)
     ap.add_argument('--out-hdr', required=True)
-    ap.add_argument('--mode', choices=('ultrahdr', 'srgb'), required=True)
+    ap.add_argument('--out-hdr10', required=True)
+    ap.add_argument('--mode', choices=('ultrahdr', 'srgb', 'hdr10'), required=True)
     ap.add_argument('--ev', type=float, required=True)
     ap.add_argument('--local-tone', type=float, required=True)
     ap.add_argument('--contrast', type=float, required=True)
     ap.add_argument('--saturation', type=float, required=True)
     ap.add_argument('--hdr-max', type=float, required=True)
+    ap.add_argument('--hdr-auto', type=int, default=0)
     ap.add_argument('--quality', type=int, required=True)
     ap.add_argument('--lens-profile', required=True)
     ap.add_argument('--lens-camera', default='')
@@ -1084,15 +1281,41 @@ def main():
     ap.add_argument('--gainmap-scale', type=int, required=True)
     ap.add_argument('--icc', required=True)
     ap.add_argument('--dims', required=True)
+    ap.add_argument('--meta-out', required=True)
     ap.add_argument('--comment-out', required=True)
     ap.add_argument('--verbose', type=int, default=0)
     args = ap.parse_args()
     try:
-        process(args)
+        if args.mode == 'hdr10':
+            args.comment = build_params_comment(
+                args.mode, args.ev, args.local_tone, args.contrast,
+                args.saturation, args.lens_profile, args.lens_camera,
+                args.hdr_max, args.max_dim, args.quality,
+                args.gainmap_quality, args.gainmap_scale,
+                hdr_auto=bool(args.hdr_auto), hdr_effective_nits=None)
+        else:
+            args.comment = None
+        CW, CH, hdr_peak_nits = process(args)
+        hdr_effective_nits = None
+        if args.mode == 'ultrahdr':
+            if args.hdr_auto:
+                hdr_effective_nits = resolve_auto_nits(hdr_peak_nits)
+                log(args.verbose, 'HDR ピーク %.1f nit -> 上限 %g nit' % (
+                    hdr_peak_nits, hdr_effective_nits))
+            else:
+                hdr_effective_nits = args.hdr_max
         comment = build_params_comment(
             args.mode, args.ev, args.local_tone, args.contrast, args.saturation,
             args.lens_profile, args.lens_camera, args.hdr_max, args.max_dim,
-            args.quality, args.gainmap_quality, args.gainmap_scale)
+            args.quality, args.gainmap_quality, args.gainmap_scale,
+            hdr_auto=bool(args.hdr_auto),
+            hdr_effective_nits=hdr_effective_nits)
+        with open(args.dims, 'w') as f:
+            f.write('%d %d\n' % (CW, CH))
+        with open(args.meta_out, 'w') as f:
+            f.write('%.1f\n' % hdr_peak_nits)
+            if hdr_effective_nits is not None:
+                f.write('%g\n' % hdr_effective_nits)
         with open(args.comment_out, 'w', encoding='utf-8') as f:
             f.write(comment + '\n')
     except Exception as exc:
@@ -1115,6 +1338,8 @@ fi
 read -r W H < "$TMP/dims" || die "画像サイズを読み取れませんでした"
 case "$W" in ''|*[!0-9]*) die "プロセッサから不正な幅が返されました: $W" ;; esac
 case "$H" in ''|*[!0-9]*) die "プロセッサから不正な高さが返されました: $H" ;; esac
+HDR_PEAK_NITS=$(awk 'NR == 1 { print; exit }' "$TMP/meta")
+HDR_EFFECTIVE_NITS=$(awk 'NR == 2 { print; exit }' "$TMP/meta")
 
 # 元 RAW の EXIF/GPS/メーカーノートを最終 JPEG にコピーする。
 # 出力は向き補正済みなので Orientation は 1、画像サイズは出力に合わせる。
@@ -1174,11 +1399,13 @@ EOF
 
 # ------------------------------------------------------- 最終出力
 # Ultra HDR は SDR ベース JPEG と PQ HDR raw を ultrahdr_app で結合し、
-# ゲインマップ付き JPEG にする。sRGB はベース JPEG をそのまま使う。
+# ゲインマップ付き JPEG にする。sRGB はベース JPEG、hdr10 は PNG をそのまま使う。
 if [ "$OUTPUT_MODE" = "ultrahdr" ]; then
+  HDR_TARGET_NITS=$HDR_EFFECTIVE_NITS
+  [ -n "$HDR_TARGET_NITS" ] || HDR_TARGET_NITS=$HDR_MAX_NITS_PY
   if [ "$VERBOSE" = "1" ]; then
     printf '%s: ultrahdr_app: %sx%s, ゲインマップ縮小率=%s, HDR 上限=%s nit\n' \
-      "$PROG" "$W" "$H" "$GAINMAP_SCALE" "$HDR_MAX_NITS" >&2
+      "$PROG" "$W" "$H" "$GAINMAP_SCALE" "$HDR_TARGET_NITS" >&2
   fi
   run_ultrahdr() {
     "$ULTRAHDR_APP" -m 0 \
@@ -1189,7 +1416,7 @@ if [ "$OUTPUT_MODE" = "ultrahdr" ]; then
       -s "$GAINMAP_SCALE" \
       -Q "$GAINMAP_QUALITY" \
       -D 1 -k 1 \
-      -L "$HDR_MAX_NITS" \
+      -L "$HDR_TARGET_NITS" \
       -z "$TMP/final.jpg"
   }
   if [ "$VERBOSE" = "1" ]; then
@@ -1204,17 +1431,25 @@ if [ "$OUTPUT_MODE" = "ultrahdr" ]; then
   fi
   [ -s "$TMP/final.jpg" ] || die "ultrahdr_app が出力ファイルを作成しませんでした"
   FINAL_TMP=$TMP/final.jpg
+elif [ "$OUTPUT_MODE" = "hdr10" ]; then
+  [ -s "$TMP/hdr10.png" ] || die "プロセッサが出力 PNG を作成しませんでした"
+  FINAL_TMP=$TMP/hdr10.png
 else
   [ -s "$TMP/base.jpg" ] || die "プロセッサが出力 JPEG を作成しませんでした"
   FINAL_TMP=$TMP/base.jpg
 fi
 
-copy_exif "$INPUT" "$FINAL_TMP" "$W" "$H"
+if [ "$OUTPUT_MODE" != "hdr10" ]; then
+  copy_exif "$INPUT" "$FINAL_TMP" "$W" "$H"
+fi
 mv -f "$FINAL_TMP" "$OUTPUT" || die "最終画像を $OUTPUT へ移動できませんでした"
 
 if [ "$OUTPUT_MODE" = "ultrahdr" ]; then
   printf '%s を書き出しました (%sx%s, Ultra HDR JPEG, Display P3, EV=%s, ローカルトーン=%s, コントラスト=%s, 彩度=%s, レンズ=%s)\n' \
     "$OUTPUT" "$W" "$H" "$EXPOSURE_EV" "$LOCAL_TONE_STRENGTH" "$CONTRAST" "$SATURATION" "$LENS_PROFILE"
+elif [ "$OUTPUT_MODE" = "hdr10" ]; then
+  printf '%s を書き出しました (%sx%s, HDR10 PNG (PQ/BT.2020, 16bit RGB), ピーク=%s nit, EV=%s, ローカルトーン=%s, コントラスト=%s, 彩度=%s, レンズ=%s)\n' \
+    "$OUTPUT" "$W" "$H" "$HDR_PEAK_NITS" "$EXPOSURE_EV" "$LOCAL_TONE_STRENGTH" "$CONTRAST" "$SATURATION" "$LENS_PROFILE"
 else
   printf '%s を書き出しました (%sx%s, sRGB SDR JPEG, EV=%s, ローカルトーン=%s, コントラスト=%s, 彩度=%s, レンズ=%s)\n' \
     "$OUTPUT" "$W" "$H" "$EXPOSURE_EV" "$LOCAL_TONE_STRENGTH" "$CONTRAST" "$SATURATION" "$LENS_PROFILE"
