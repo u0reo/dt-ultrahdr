@@ -126,7 +126,8 @@ NOISE_REDUCTION で有効にします。
   GAINMAP_SCALE=4        ゲインマップの縮小率 1..128
 
 実行時の環境変数:
-  THREADS=<nproc>        darktable のワーカースレッド数
+  THREADS=<nproc>        darktable とトーンマップ/PNG圧縮のワーカースレッド数
+                         (既定: nproc)
   ULTRAHDR_APP=<パス>    ultrahdr_app バイナリ (既定: PATH、
                          /usr/local/bin、/usr/bin を検索)
   TMPDIR=/tmp            一時ファイル置き場 (PFM が大きい: 6048x4024 で
@@ -910,7 +911,8 @@ if ! python3 - \
   --dims "$TMP/dims" \
   --meta-out "$TMP/meta" \
   --comment-out "$TMP/exif_comment.txt" \
-  --verbose "$VERBOSE" <<'PYEOF'
+  --verbose "$VERBOSE" \
+  --threads "$THREADS" <<'PYEOF'
 import argparse
 import json
 import math
@@ -919,6 +921,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import xml.etree.ElementTree as ET
 import zlib
 
@@ -968,6 +971,7 @@ class PfmReader:
         # ラスタは下から上だが、darktable は scale=-1.0 で書き出す。
         self.dtype = '<f4' if scale < 0 else '>f4'
         self.bottom_up = True
+        self._lock = threading.Lock()
 
     def read_rows(self, y0, y1):
         """上から数えた [y0, y1) 行を float32 RGB で返す。"""
@@ -976,9 +980,10 @@ class PfmReader:
             file_row0 = self.h - y1
         else:
             file_row0 = y0
-        self.f.seek(self.offset + file_row0 * self.w * 3 * 4)
         count = nrows * self.w * 3
-        arr = np.fromfile(self.f, dtype=self.dtype, count=count)
+        with self._lock:
+            self.f.seek(self.offset + file_row0 * self.w * 3 * 4)
+            arr = np.fromfile(self.f, dtype=self.dtype, count=count)
         if arr.size != count:
             raise ValueError('PFM が途中で切れています: %d 個の float を想定、実際は %d 個' % (count, arr.size))
         arr = arr.reshape(nrows, self.w, 3)
@@ -1154,6 +1159,7 @@ class Png16Writer:
 
     _SIGNATURE = b'\x89PNG\r\n\x1a\n'
     _IDAT_LIMIT = 1 << 20
+    _ZLIB_HEADER = b'\x78\x9c'  # zlib, window 15, deflate level 6
 
     def __init__(self, path, width, height):
         self.width = width
@@ -1163,6 +1169,8 @@ class Png16Writer:
         self.f = open(path, 'wb')
         self._idat = bytearray()
         self._zlib = zlib.compressobj(6)
+        self._parallel = False
+        self._adler = 1
         self.f.write(self._SIGNATURE)
         self._write_chunk(
             b'IHDR', struct.pack('>IIBBBBB', width, height, 16, 2, 0, 0, 0))
@@ -1185,25 +1193,61 @@ class Png16Writer:
             self._write_chunk(b'IDAT', bytes(self._idat))
             self._idat.clear()
 
-    def write_rows(self, rgb16):
+    @staticmethod
+    def _filtered_rows(rgb16, width):
         rgb16 = np.asarray(rgb16)
         nrows = rgb16.shape[0]
-        if rgb16.shape != (nrows, self.width, 3):
+        if rgb16.shape != (nrows, width, 3):
             raise ValueError('PNG の行サイズが不正です: %r' % (rgb16.shape,))
         big = np.ascontiguousarray(rgb16, dtype='>u2')
-        packed = big.view(np.uint8).reshape(nrows, self.width * 6)
-        raw = np.empty((nrows, 1 + self.width * 6), dtype=np.uint8)
+        packed = big.view(np.uint8).reshape(nrows, width * 6)
+        raw = np.empty((nrows, 1 + width * 6), dtype=np.uint8)
         raw[:, 0] = 0
         raw[:, 1:] = packed
+        return raw
+
+    @staticmethod
+    def encode_segment(rgb16, width, final):
+        """1 チャンク分の行を raw deflate セグメントに圧縮する。"""
+        raw = Png16Writer._filtered_rows(rgb16, width)
+        comp = zlib.compressobj(6, zlib.DEFLATED, -15)
+        out = comp.compress(raw.tobytes())
+        out += comp.flush(zlib.Z_FINISH if final else zlib.Z_SYNC_FLUSH)
+        return out, raw.size, zlib.adler32(raw)
+
+    @staticmethod
+    def _adler_combine(adler1, adler2, length2):
+        mod = 65521
+        s1 = ((adler1 & 0xffff) + (adler2 & 0xffff) - 1) % mod
+        s2 = ((adler1 >> 16) + (adler2 >> 16)
+              + length2 * ((adler1 & 0xffff) - 1)) % mod
+        return s1 | (s2 << 16)
+
+    def write_segment(self, segment, raw_len, adler, rows):
+        if raw_len != rows * (1 + self.width * 6):
+            raise ValueError('PNG セグメントの行サイズが不正です: %d' % raw_len)
+        if not self._parallel:
+            self._parallel = True
+            self._emit(self._ZLIB_HEADER)
+        self._emit(segment)
+        self._adler = self._adler_combine(self._adler, adler, raw_len)
+        self.rows_written += rows
+
+    def write_rows(self, rgb16):
+        raw = self._filtered_rows(rgb16, self.width)
+        nrows = raw.shape[0]
         self._emit(self._zlib.compress(raw.tobytes()))
         self.rows_written += nrows
-        del big, packed, raw
+        del raw
 
     def finish(self, comment=None):
         if self.rows_written != self.height:
             raise ValueError('PNG の行数が足りません: %d / %d' % (
                 self.rows_written, self.height))
-        self._emit(self._zlib.flush(), final=True)
+        if self._parallel:
+            self._emit(struct.pack('>I', self._adler & 0xffffffff), final=True)
+        else:
+            self._emit(self._zlib.flush(), final=True)
         if comment:
             self._write_chunk(
                 b'tEXt', b'Comment\x00' + comment.encode('latin-1', 'replace'))
@@ -1831,10 +1875,23 @@ def process(args):
         hdr_f = open(args.out_hdr, 'wb') if args.mode == 'ultrahdr' else None
         png_w = Png16Writer(args.out_hdr10, CW, CH) if is_hdr10 else None
         try:
-            for oy0 in range(0, CH, chunk_rows):
-                oy1 = min(CH, oy0 + chunk_rows)
+            chunk_ranges = [
+                (oy0, min(CH, oy0 + chunk_rows))
+                for oy0 in range(0, CH, chunk_rows)
+            ]
+            workers = int(getattr(args, 'threads', 1) or 1)
+            workers = max(1, min(workers, len(chunk_ranges)))
+            parallel_png = is_hdr10 and workers > 1
+            if verbose:
+                log(True, 'トーンマップ並列度: %d スレッド (%d チャンク)'
+                    % (workers, len(chunk_ranges)))
+
+            def process_chunk(oy0, oy1):
                 py0 = cy + oy0
                 py1 = cy + oy1
+                chunk_peak = 0.0
+                chunk_raw_peak = 0.0
+                packed_bytes = None
                 if noise_reduction > 0.0:
                     # guided filter は半径の 2 倍の余白が必要。PFM から
                     # 余白付きで読み、中央の出力範囲だけを取り出す。
@@ -1973,7 +2030,7 @@ def process(args):
 
                 # ---- HDR10 側: リニア Display P3 -> リニア BT.2020 に変換し、
                 # 絶対輝度 (SDR 白 = 203 nit) にして PQ 符号化 (16bit RGB)。
-                if png_w is not None:
+                if is_hdr10:
                     r = X[..., 0]
                     g = X[..., 1]
                     b = X[..., 2]
@@ -1991,36 +2048,38 @@ def process(args):
                     nits = conv * sdr_white_nits
                     np.clip(nits, np.float32(0.0), hdr_max, out=nits)
                     peak = float(nits.max())
-                    if peak > hdr_peak_nits:
-                        hdr_peak_nits = peak
                     nits *= np.float32(1.0 / 10000.0)
                     pq = pq_oetf(nits)
                     codes16 = np.floor(
                         pq * np.float32(65535.0) + np.float32(0.5))
                     np.clip(codes16, np.float32(0.0), np.float32(65535.0),
                             out=codes16)
-                    png_w.write_rows(codes16.astype(np.uint16))
-                    del r, g, b, conv, nits, pq, codes16, X
-                    continue
+                    del r, g, b, conv, nits, pq, X
+                    payload = codes16.astype(np.uint16)
+                    del codes16
+                    if parallel_png:
+                        payload = Png16Writer.encode_segment(
+                            payload, CW, oy1 == CH)
+                    return (oy0, oy1, None, None, payload, peak, 0.0)
 
                 # ---- HDR 側: 絶対輝度 (SDR 白 = 203 nit) に直し、
                 # HDR_MAX_NITS でクリップして PQ に符号化 (RGBA1010102)。
                 # 10000 nit を 1.0 とする相対値で PQ OETF に入力する。
-                if hdr_f is not None:
+                if args.mode == 'ultrahdr':
                     nits = X * sdr_white_nits
                     np.clip(nits, np.float32(0.0), hdr_max, out=nits)
                     if hdr_auto and gainmap_scale <= 1:
                         peak = float(nits.max())
-                        if peak > hdr_peak_nits:
-                            hdr_peak_nits = peak
+                        if peak > chunk_peak:
+                            chunk_peak = peak
                     nits *= np.float32(1.0 / 10000.0)
                     pq = pq_oetf(nits)
                     codes = np.floor(pq * np.float32(1023.0) + np.float32(0.5))
                     np.clip(codes, np.float32(0.0), np.float32(1023.0), out=codes)
                     if hdr_auto:
                         raw_peak = float(nits.max()) * 10000.0
-                        if raw_peak > hdr_raw_peak_nits:
-                            hdr_raw_peak_nits = raw_peak
+                        if raw_peak > chunk_raw_peak:
+                            chunk_raw_peak = raw_peak
                     if hdr_auto and gainmap_scale > 1:
                         # ultrahdr_app はゲインマップを scale x scale の
                         # 平均値から作るため、同じブロック平均で実効ピークを測る。
@@ -2034,8 +2093,8 @@ def process(args):
                             block_nits = pq_eotf(block * np.float32(1.0 / 1023.0)) \
                                 * np.float32(10000.0)
                             peak = float(block_nits.max())
-                            if peak > hdr_peak_nits:
-                                hdr_peak_nits = peak
+                            if peak > chunk_peak:
+                                chunk_peak = peak
                             del block, block_nits
                     codes = codes.astype(np.uint32)
                     packed = (
@@ -2044,7 +2103,7 @@ def process(args):
                         | (codes[..., 2] << np.uint32(20))
                         | np.uint32(3 << 30)
                     )
-                    hdr_f.write(packed.astype('<u4').tobytes())
+                    packed_bytes = packed.astype('<u4').tobytes()
                     del nits, pq, codes, packed
 
                 # ---- SDR ベース: ニー 0.70、漸近線 1.0 の有理関数ショルダー。
@@ -2075,10 +2134,60 @@ def process(args):
                     del r, g, b, conv
 
                 srgb = srgb_oetf(disp)
-                out8[oy0:oy1, :, :] = np.floor(
+                out_chunk = np.floor(
                     srgb * np.float32(255.0) + np.float32(0.5)
                 ).astype(np.uint8)
                 del X, disp, srgb
+                return (oy0, oy1, out_chunk, packed_bytes, None,
+                        chunk_peak, chunk_raw_peak)
+
+            def iter_results():
+                if workers <= 1:
+                    for oy0, oy1 in chunk_ranges:
+                        yield process_chunk(oy0, oy1)
+                    return
+                from collections import deque
+                from concurrent.futures import ThreadPoolExecutor
+                max_pending = workers * 2 + 2
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    pending = deque()
+                    it = iter(chunk_ranges)
+                    for r in it:
+                        pending.append(pool.submit(process_chunk, r[0], r[1]))
+                        if len(pending) >= max_pending:
+                            break
+                    while pending:
+                        fut = pending.popleft()
+                        try:
+                            res = fut.result()
+                        except BaseException:
+                            for p in pending:
+                                p.cancel()
+                            raise
+                        yield res
+                        nxt = next(it, None)
+                        if nxt is not None:
+                            pending.append(
+                                pool.submit(process_chunk, nxt[0], nxt[1]))
+
+            for (oy0, oy1, out_chunk, packed,
+                 png_payload, peak, raw_peak) in iter_results():
+                if peak > hdr_peak_nits:
+                    hdr_peak_nits = peak
+                if raw_peak > hdr_raw_peak_nits:
+                    hdr_raw_peak_nits = raw_peak
+                if png_payload is not None:
+                    if parallel_png:
+                        seg, raw_len, adler = png_payload
+                        png_w.write_segment(
+                            seg, raw_len, adler, oy1 - oy0)
+                    else:
+                        png_w.write_rows(png_payload)
+                    continue
+                if packed is not None:
+                    hdr_f.write(packed)
+                if out_chunk is not None:
+                    out8[oy0:oy1, :, :] = out_chunk
             if png_w is not None:
                 png_w.finish(getattr(args, 'comment', None))
         finally:
@@ -2152,6 +2261,7 @@ def main():
     ap.add_argument('--meta-out', required=True)
     ap.add_argument('--comment-out', required=True)
     ap.add_argument('--verbose', type=int, default=0)
+    ap.add_argument('--threads', type=int, default=1)
     args = ap.parse_args()
     try:
         lens_applied = detect_lens_application(

@@ -54,6 +54,46 @@ for f in interval_raw/*.dng; do
 done
 ```
 
+### 複数枚を並列で現像する場合
+
+入力ファイル名の順を保ったまま連番を振り、`xargs -P` で複数プロセスを並列実行します。
+`THREADS` は 1 プロセス内の darktable / トーンマップ処理 / HDR10 PNG 圧縮のスレッド数です。
+`-P` と `THREADS` の積が論理 CPU 数を超えないようにします（8 コア / 16 スレッドなら
+`-P 4`・`THREADS=4` が目安。メモリが少ない場合は `-P` を下げます）。
+
+ローカル:
+
+```sh
+mkdir -p frames_hdr10 .tmp
+i=0
+for f in interval_raw/*.dng; do
+  i=$((i+1))
+  printf '%s\0%s\0' "$i" "$f"
+done | TMPDIR="$PWD/.tmp" THREADS=4 xargs -0 -n 2 -P 4 sh -c '
+  n=$1
+  src=$2
+  OUTPUT_MODE=hdr10 ./dt-ultrahdr.py "$src" "frames_hdr10/frame_$(printf "%04d" "$n").png"
+' _
+```
+
+Docker:
+
+```sh
+mkdir -p frames_hdr10
+i=0
+for f in interval_raw/*.dng; do
+  i=$((i+1))
+  printf '%s\0%s\0' "$i" "$f"
+done | THREADS=4 xargs -0 -n 2 -P 4 sh -c '
+  n=$1
+  src=$2
+  OUTPUT_MODE=hdr10 DT_DISK_TMP=1 ./docker-run.sh "$src" "frames_hdr10/frame_$(printf "%04d" "$n").png"
+' _
+```
+
+- 並列実行時は `/tmp` が tmpfs だと PFM で RAM を消費するため、ローカルは `TMPDIR` をディスクへ、Docker は `DT_DISK_TMP=1` にしています。
+- 出力は `frames_hdr10/frame_0001.png` のような 4 桁連番です。
+
 ## 2. HDR10 の H.265 MP4 にする（ローカル）
 
 入力の `-framerate` は「1 枚を何秒で表示するか」に合わせて自由に変えられます。

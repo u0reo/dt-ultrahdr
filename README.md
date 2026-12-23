@@ -56,7 +56,7 @@ libultrahdr の `ultrahdr_app` で Ultra HDR を生成します。
 
 | 変数 | 既定値 | 説明 |
 | --- | --- | --- |
-| THREADS | nproc | darktable のワーカースレッド数 |
+| THREADS | nproc | darktable、トーンマップ処理（numpy）、HDR10 PNG の deflate 圧縮に使うワーカースレッド数。複数枚を並列実行するときは `-P` と `THREADS` の積が論理 CPU 数を超えないよう調整 |
 | VERBOSE | 0 | 1 で darktable / 処理ログを表示 |
 | ULTRAHDR_APP | 自動検索 | ultrahdr_app のパス。docker-run.sh では指定したホスト側の実行ファイルをコンテナの /usr/local/bin/ultrahdr_app に読み取り専用マウントして使用（コンテナ内で実行可能なバイナリであること） |
 | TMPDIR | /tmp | 一時ファイル置き場（PFM が約 290 MB になるため、小さな tmpfs の場合は別ディスクを指定）。docker-run.sh では指定したホスト側ディレクトリ配下に一時ディレクトリを作り、コンテナの /tmp にマウントする |
@@ -336,9 +336,15 @@ EXPOSURE_EV=1 CONTRAST=0 \
 ## 並列処理
 
 複数枚の RAW は、スクリプトの外側でファイルごとに並列実行できます。
+`THREADS` は darktable、Python のトーンマップ処理、HDR10 PNG の deflate 圧縮に
+使われます。JPEG エンコードや Ultra HDR の仕上げ（ultrahdr_app）は
+1 プロセス内では並列にならないため、複数枚は `-P` でプロセス並列にするのも効果的です。
 1 プロセスあたりフル解像度で一時ファイルがピーク約 700MB になり、darktable と
 numpy もメモリを使うため、並列数は RAM に合わせて調整してください。
-4 コア / 3.7GiB 程度の環境では、まず `-P 2`（2 並列）・`THREADS=2` 程度が目安です。
+`-P`（同時プロセス数）と `THREADS`（プロセス内スレッド数）の積が論理 CPU 数を
+超えないようにします。4 コア / 3.7GiB 程度の環境では、まず `-P 2`（2 並列）・
+`THREADS=2` 程度が目安です。8 コア / 16 スレッド・十分な RAM なら `-P 4`・
+`THREADS=4` 程度から試してください。
 
 ### Docker（`docker-run.sh`）で並列実行
 
