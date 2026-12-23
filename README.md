@@ -20,8 +20,9 @@ libultrahdr の `ultrahdr_app` で Ultra HDR を生成します。
 
 ## 環境変数
 
-現像・出力オプションは、スクリプト直接実行でも `docker-run.sh` でも同じ環境変数名で指定できます
-（`docker-run.sh` はこれらをコンテナへ自動転送します）。
+現像・出力オプションは、スクリプト直接実行でも `docker-run.sh` でも同じ環境変数名で指定できます。
+実行環境・スクリプト設定も `docker-run.sh` がそれぞれの用途に合わせて反映します
+（`DT_IMAGE` / `DT_DISK_TMP` は `docker-run.sh` 専用です）。
 
 ### 現像・出力オプション
 
@@ -55,13 +56,13 @@ libultrahdr の `ultrahdr_app` で Ultra HDR を生成します。
 
 | 変数 | 既定値 | 説明 |
 | --- | --- | --- |
-| THREADS | nproc | darktable のワーカースレッド数（docker-run.sh でも指定可） |
-| VERBOSE | 0 | 1 で darktable / 処理ログを表示（docker-run.sh でも指定可） |
-| ULTRAHDR_APP | 自動検索 | ultrahdr_app のパス。docker-run.sh ではコンテナ内のバイナリを使用するため転送されない |
-| TMPDIR | /tmp | 一時ファイル置き場（PFM が約 290 MB になるため、小さな tmpfs の場合は別ディスクを指定）。docker-run.sh では使われず、ディスク上に置く場合は DT_DISK_TMP=1 を指定 |
-| KEEP_TEMP | 0 | 1 で一時ディレクトリを終了時に保持。docker-run.sh では転送されず、コンテナ終了時に破棄される |
+| THREADS | nproc | darktable のワーカースレッド数 |
+| VERBOSE | 0 | 1 で darktable / 処理ログを表示 |
+| ULTRAHDR_APP | 自動検索 | ultrahdr_app のパス。docker-run.sh では指定したホスト側の実行ファイルをコンテナの /usr/local/bin/ultrahdr_app に読み取り専用マウントして使用（コンテナ内で実行可能なバイナリであること） |
+| TMPDIR | /tmp | 一時ファイル置き場（PFM が約 290 MB になるため、小さな tmpfs の場合は別ディスクを指定）。docker-run.sh では指定したホスト側ディレクトリ配下に一時ディレクトリを作り、コンテナの /tmp にマウントする |
+| KEEP_TEMP | 0 | 1 で一時ディレクトリを終了時に保持。docker-run.sh ではホスト側の一時ディレクトリを保持し、保存先を表示する |
 | DT_IMAGE | ローカルまたは GHCR | docker-run.sh が使用する Docker イメージ（既定はローカルの dt-ultrahdr、無ければ ghcr.io/u0reo/dt-ultrahdr） |
-| DT_DISK_TMP | 0 | docker-run.sh で 1 にすると、コンテナの /tmp を tmpfs ではなくディスク上の一時ディレクトリにする |
+| DT_DISK_TMP | 0 | docker-run.sh で 1 にすると、TMPDIR 未指定時は /var/tmp 配下の一時ディレクトリをコンテナの /tmp にマウントする |
 
 `HDR_MAX_NITS=auto`（既定）は、ゲインマップ生成と同じ
 `GAINMAP_SCALE`×`GAINMAP_SCALE` のブロック平均で HDR 実効ピーク輝度（最大 RGB）を
@@ -133,14 +134,18 @@ OUTPUT_MODE=hdr10 ./docker-run.sh input.dng frame_0001.png
 # RAM を節約して /tmp をディスク上に置く
 DT_DISK_TMP=1 ./docker-run.sh input.ARW output.jpg
 
+# ホスト側の指定ディレクトリを一時領域に使い、終了後も保持する
+TMPDIR="$PWD/.tmp" KEEP_TEMP=1 ./docker-run.sh input.ARW output.jpg
+
 # イメージを明示
 DT_IMAGE=ghcr.io/u0reo/dt-ultrahdr ./docker-run.sh input.ARW output.jpg
 ```
 
 - ローカルに `dt-ultrahdr` があればそれを、無ければ GHCR の
   `ghcr.io/u0reo/dt-ultrahdr` を使います（`DT_IMAGE` で上書き可能）。
-- 既定の `/tmp` は tmpfs（`size=1g`）。`DT_DISK_TMP=1` では `/var/tmp` に作った一時ディレクトリを
-  `/tmp` にマウントし、終了時に削除します。
+- 既定の `/tmp` は tmpfs（`size=1g`）。`TMPDIR=<dir>` を指定するとそのホスト側ディレクトリ配下に
+  一時ディレクトリを作って `/tmp` にマウントし、`DT_DISK_TMP=1` だけの場合は `/var/tmp` を使います。
+  終了時に削除し、`KEEP_TEMP=1` の場合は保持して保存先を表示します。
 - 引数が足りない場合はスクリプト内の `##` コメントから使い方を表示します。
 
 ### docker run を直接使う
