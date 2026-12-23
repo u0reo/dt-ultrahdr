@@ -18,42 +18,50 @@ libultrahdr の `ultrahdr_app` で Ultra HDR を生成します。
   `wb_temperature` / `wb_tint`、`noise_reduction` / `nr_edge` / `nr_color` も記録）
 - ベース JPEG は 4:2:2・品質 95（`JPEG_QUALITY=95`）、ゲインマップは 1/4 スケール・品質 95
 
-## 主な環境変数
+## 環境変数
 
-`docker-run.sh` 列は、ラッパーがホスト環境からコンテナへ自動で渡すかどうかです。
-`×` の変数は `docker-run.sh` では指定できません（`docker run` を直接使うか、
-ラッパー側の `DT_*` を使用してください）。
+現像・出力オプションは、スクリプト直接実行でも `docker-run.sh` でも同じ環境変数名で指定できます
+（`docker-run.sh` はこれらをコンテナへ自動転送します）。
 
-| 変数 | 既定値 | 説明 | docker-run.sh |
-| --- | --- | --- | :---: |
-| `OUTPUT_MODE` | `ultrahdr` | `ultrahdr`（Display P3 Ultra HDR JPEG）、`srgb`（SDR sRGB JPEG）、または `hdr10`（HDR10 動画用 16bit PQ/BT.2020 PNG） | ○ |
-| `EXPOSURE_EV` | `auto` | 露出補正（段）。`auto` は RAW の撮影時露出補正を適用、数値で上書き | ○ |
-| `LOCAL_TONE_STRENGTH` | `0` | ローカルトーン補正（暗部を持ち上げ明部を抑える局所的な明暗補正）の強さ 0..1 | ○ |
-| `CONTRAST` | `1.0` | S カーブの強さ 0..2（0 = なし、1 = 標準、2 = 強め） | ○ |
-| `SATURATION` | `1.0` | 彩度係数 0..2 | ○ |
-| `SHADOWS` | `0` | シャドウ -100..100。負で暗部を暗く、正で明るくする | ○ |
-| `HIGHLIGHTS` | `0` | ハイライト -100..100。正で明部を明るく、負で抑える | ○ |
-| `WHITES` | `0` | 白レベル -100..100。明部を中心に全体の明るさを調整 | ○ |
-| `BLACKS` | `0` | 黒レベル -100..100。正で黒基準を持ち上げ、負で潰す（リニア RGB への加算オフセット） | ○ |
-| `CLARITY` | `0` | 明瞭度 -100..100。低解像度の log 輝度を使った中周波の局所コントラスト | ○ |
-| `DEHAZE` | `0` | かすみ除去 0..100。暗チャンネルプライアで空気光と透過マップを低解像度推定して除去（0 = オフ） | ○ |
-| `WB_TEMPERATURE` | `auto` | ホワイトバランスの色温度（K）。`auto` は RAW の撮影時設定（as-shot）。数値は 1901..25000（末尾 `K` も可）で darktable の temperature モジュールに反映 | ○ |
-| `WB_TINT` | `1.0` | ホワイトバランスのティント 0.135..2.326（1.0 = 標準）。`WB_TEMPERATURE` に数値を指定したときだけ有効 | ○ |
-| `NOISE_REDUCTION` | `0` | ノイズ軽減の強さ 0..100（0 = オフ）。log 輝度と色差の guided filter で平滑化 | ○ |
-| `NR_EDGE` | `50` | エッジ部のノイズ軽減 0..100（`NOISE_REDUCTION` > 0 のとき有効） | ○ |
-| `NR_COLOR` | `50` | 色ノイズ軽減 0..100（`NOISE_REDUCTION` > 0 のとき有効） | ○ |
-| `LENS_PROFILE` | `auto` | `auto` / `none` / `embedded` / Lensfun レンズ名 | ○ |
-| `LENS_CAMERA` | 空 | レンズ名指定時のカメラ Model 上書き | ○ |
-| `HDR_MAX_NITS` | `auto` | Ultra HDR の HDR 上限（nit）。`auto` はゲインマップ解像度のブロック平均ピーク（最大 RGB）を 1000 nit 単位で切り上げて、さらに +1000 した値（下限 1000・上限 10000）、数値は 203..10000 で固定。HDR10 では `auto` は PQ 上限の 10000 nit まで保持して実際のピーク nit を表示、数値はクリップ上限 | ○ |
-| `MAX_DIM` | `0` | 出力長辺の最大ピクセル数（0 = 元サイズ） | ○ |
-| `JPEG_QUALITY` | `95` | ベース SDR JPEG の品質（Ultra HDR / sRGB 用） | ○ |
-| `GAINMAP_QUALITY` | `95` | ゲインマップ JPEG の品質（Ultra HDR 用） | ○ |
-| `GAINMAP_SCALE` | `4` | ゲインマップの縮小率（Ultra HDR 用） | ○ |
-| `THREADS` | `nproc` | darktable のワーカースレッド数 | ○ |
-| `ULTRAHDR_APP` | 自動検索 | `ultrahdr_app` のパス | ×（コンテナ内のバイナリを使用） |
-| `TMPDIR` | `/tmp` | 一時ファイル置き場（PFM が約 290 MB になるため、小さな tmpfs の場合は別ディスクを指定） | ×（`DT_DISK_TMP=1` で切替） |
-| `VERBOSE` | `0` | `1` で darktable / 処理ログを表示 | ○ |
-| `KEEP_TEMP` | `0` | `1` で一時ディレクトリを終了時に保持 | ×（コンテナ終了時に破棄） |
+### 現像・出力オプション
+
+| 変数 | 既定値 | 最小 | 最大 | 説明 |
+| --- | --- | ---: | ---: | --- |
+| OUTPUT_MODE | ultrahdr | — | — | ultrahdr（Display P3 Ultra HDR JPEG）、srgb（SDR sRGB JPEG）、または hdr10（HDR10 動画用 16bit PQ/BT.2020 PNG） |
+| EXPOSURE_EV | auto | -10 | 10 | 露出補正（段）。auto は RAW の撮影時露出補正を適用、数値で上書き |
+| LOCAL_TONE_STRENGTH | 0 | 0 | 1 | ローカルトーン補正（暗部を持ち上げ明部を抑える局所的な明暗補正）の強さ |
+| CONTRAST | 1.0 | 0 | 2 | S カーブの強さ（0 = なし、1 = 標準、2 = 強め） |
+| SATURATION | 1.0 | 0 | 2 | 彩度係数 |
+| SHADOWS | 0 | -100 | 100 | シャドウ。負で暗部を暗く、正で明るくする |
+| HIGHLIGHTS | 0 | -100 | 100 | ハイライト。正で明部を明るく、負で抑える |
+| WHITES | 0 | -100 | 100 | 白レベル。明部を中心に全体の明るさを調整 |
+| BLACKS | 0 | -100 | 100 | 黒レベル。正で黒基準を持ち上げ、負で潰す（リニア RGB への加算オフセット） |
+| CLARITY | 0 | -100 | 100 | 明瞭度。低解像度の log 輝度を使った中周波の局所コントラスト |
+| DEHAZE | 0 | 0 | 100 | かすみ除去。暗チャンネルプライアで空気光と透過マップを低解像度推定して除去（0 = オフ） |
+| WB_TEMPERATURE | auto | 1901 | 25000 | ホワイトバランスの色温度（K）。auto は RAW の撮影時設定（as-shot）。数値指定時は darktable の temperature モジュールに反映（末尾 K も可） |
+| WB_TINT | 1.0 | 0.135 | 2.326 | ホワイトバランスのティント（1.0 = 標準）。WB_TEMPERATURE に数値を指定したときだけ有効 |
+| NOISE_REDUCTION | 0 | 0 | 100 | ノイズ軽減の強さ（0 = オフ）。log 輝度と色差の guided filter で平滑化 |
+| NR_EDGE | 50 | 0 | 100 | エッジ部のノイズ軽減（NOISE_REDUCTION > 0 のとき有効） |
+| NR_COLOR | 50 | 0 | 100 | 色ノイズ軽減（NOISE_REDUCTION > 0 のとき有効） |
+| LENS_PROFILE | auto | — | — | auto / none / embedded / Lensfun レンズ名 |
+| LENS_CAMERA | 空 | — | — | レンズ名指定時のカメラ Model 上書き |
+| HDR_MAX_NITS | auto | 203 | 10000 | Ultra HDR の HDR 上限（nit）。auto はゲインマップ解像度のブロック平均ピーク（最大 RGB）を 1000 nit 単位で切り上げて、さらに +1000 した値（下限 1000・上限 10000）、数値は固定。HDR10 では auto は PQ 上限の 10000 nit まで保持して実際のピーク nit を表示、数値はクリップ上限 |
+| MAX_DIM | 0 | 0 | 100000 | 出力長辺の最大ピクセル数（0 = 元サイズ） |
+| JPEG_QUALITY | 95 | 1 | 100 | ベース SDR JPEG の品質（Ultra HDR / sRGB 用） |
+| GAINMAP_QUALITY | 95 | 1 | 100 | ゲインマップ JPEG の品質（Ultra HDR 用） |
+| GAINMAP_SCALE | 4 | 1 | 128 | ゲインマップの縮小率（Ultra HDR 用） |
+
+### 実行環境・スクリプト設定
+
+| 変数 | 既定値 | 説明 |
+| --- | --- | --- |
+| THREADS | nproc | darktable のワーカースレッド数（docker-run.sh でも指定可） |
+| VERBOSE | 0 | 1 で darktable / 処理ログを表示（docker-run.sh でも指定可） |
+| ULTRAHDR_APP | 自動検索 | ultrahdr_app のパス。docker-run.sh ではコンテナ内のバイナリを使用するため転送されない |
+| TMPDIR | /tmp | 一時ファイル置き場（PFM が約 290 MB になるため、小さな tmpfs の場合は別ディスクを指定）。docker-run.sh では使われず、ディスク上に置く場合は DT_DISK_TMP=1 を指定 |
+| KEEP_TEMP | 0 | 1 で一時ディレクトリを終了時に保持。docker-run.sh では転送されず、コンテナ終了時に破棄される |
+| DT_IMAGE | ローカルまたは GHCR | docker-run.sh が使用する Docker イメージ（既定はローカルの dt-ultrahdr、無ければ ghcr.io/u0reo/dt-ultrahdr） |
+| DT_DISK_TMP | 0 | docker-run.sh で 1 にすると、コンテナの /tmp を tmpfs ではなくディスク上の一時ディレクトリにする |
 
 `HDR_MAX_NITS=auto`（既定）は、ゲインマップ生成と同じ
 `GAINMAP_SCALE`×`GAINMAP_SCALE` のブロック平均で HDR 実効ピーク輝度（最大 RGB）を
@@ -104,11 +112,6 @@ OUTPUT_MODE=hdr10 ./dt-ultrahdr.py input.dng frame_0001.png
 
 ffmpeg での HDR10 動画化（30fps 固定、表示ペースは `-framerate` で調整）、
 Docker 版 ffmpeg のコマンドは [TIMELAPSE.md](TIMELAPSE.md) を参照してください。
-
-`docker-run.sh` 固有の環境変数:
-
-- `DT_IMAGE`: 使用する Docker イメージ
-- `DT_DISK_TMP=1`: `/tmp` を tmpfs ではなくディスク上の一時ディレクトリにする
 
 ## Docker で使う（推奨）
 
