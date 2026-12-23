@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import math
 import os
@@ -29,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import xml.etree.ElementTree as ET
 import zlib
 from types import SimpleNamespace
@@ -2050,6 +2052,95 @@ def process(args):
         pfm.close()
 
 
+_WRITE_RETRY_ATTEMPTS = 5
+_TRANSIENT_WRITE_ERRNOS = {
+    getattr(errno, name) for name in (
+        "ENOENT", "EIO", "ESTALE", "ETIMEDOUT", "EAGAIN",
+        "ENOTCONN", "EHOSTUNREACH", "ENETUNREACH",
+        "ECONNRESET", "ENETDOWN", "EHOSTDOWN")
+    if hasattr(errno, name)
+}
+
+
+def _is_transient_write_error(exc):
+    return isinstance(exc, OSError) and exc.errno in _TRANSIENT_WRITE_ERRNOS
+
+
+def _warn_write_retry(dst, action, exc, delay, next_attempt):
+    print("%s: 警告: 出力先 %s への%sに失敗しました (%s)。"
+          "%.1f 秒後に再試行します (%d/%d)"
+          % (PROG, dst, action, exc, delay, next_attempt,
+             _WRITE_RETRY_ATTEMPTS), file=sys.stderr)
+
+
+def write_output_file(src, dst):
+    """最終画像を dst へ書き出す。
+
+    同一ファイルシステムなら os.replace で原子的に置き換える。異なる場合は
+    宛先ディレクトリ内の一時ファイルへコピーしてから rename するため、
+    /tmp から CIFS への書き出しでも途中までのファイルが最終パスに残らない。
+    CIFS で一時的に起きる ENOENT / ESTALE / ETIMEDOUT などは再試行する。
+    """
+    dst_abs = os.path.abspath(dst)
+    dst_dir = os.path.dirname(dst_abs)
+
+    for attempt in range(1, _WRITE_RETRY_ATTEMPTS + 1):
+        try:
+            os.replace(src, dst_abs)
+            return
+        except OSError as exc:
+            if exc.errno == errno.EXDEV:
+                break
+            if (not _is_transient_write_error(exc)
+                    or attempt >= _WRITE_RETRY_ATTEMPTS):
+                raise
+            delay = 0.5 * (2 ** (attempt - 1))
+            _warn_write_retry(dst, "置き換え", exc, delay, attempt + 1)
+            time.sleep(delay)
+
+    tmp_path = None
+    for attempt in range(1, _WRITE_RETRY_ATTEMPTS + 1):
+        tmp_path = os.path.join(
+            dst_dir, ".dt-ultrahdr.%d.%s.tmp"
+            % (os.getpid(), os.urandom(6).hex()))
+        created = False
+        try:
+            with open(src, "rb") as sf:
+                with open(tmp_path, "xb") as df:
+                    created = True
+                    shutil.copyfileobj(sf, df, 1024 * 1024)
+            break
+        except OSError as exc:
+            if created:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            tmp_path = None
+            if (not _is_transient_write_error(exc)
+                    or attempt >= _WRITE_RETRY_ATTEMPTS):
+                raise
+            delay = 0.5 * (2 ** (attempt - 1))
+            _warn_write_retry(dst, "コピー", exc, delay, attempt + 1)
+            time.sleep(delay)
+
+    for attempt in range(1, _WRITE_RETRY_ATTEMPTS + 1):
+        try:
+            os.replace(tmp_path, dst_abs)
+            return
+        except OSError as exc:
+            if (not _is_transient_write_error(exc)
+                    or attempt >= _WRITE_RETRY_ATTEMPTS):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
+            delay = 0.5 * (2 ** (attempt - 1))
+            _warn_write_retry(dst, "置き換え", exc, delay, attempt + 1)
+            time.sleep(delay)
+
+
 # --------------------------------------------------------------------- main
 def main(argv=None):
     if argv is None:
@@ -2383,9 +2474,10 @@ def main(argv=None):
             copy_exif(input_path, final_file, W, H, verbose, comment,
                       exiftool_config)
 
-        if os.path.exists(output_path):
-            os.remove(output_path)
-        shutil.move(final_file, output_path)
+        try:
+            write_output_file(final_file, output_path)
+        except OSError as exc:
+            die("最終画像を %s へ書き出せませんでした: %s" % (output_path, exc))
 
         if output_mode == "ultrahdr":
             print("%s を書き出しました (%dx%d, Ultra HDR JPEG, Display P3, "

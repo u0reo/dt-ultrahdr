@@ -2391,6 +2391,29 @@ EOF
   fi
 }
 
+# CIFS などで一時的に起きる書き込みエラー (ENOENT / ESTALE / ETIMEDOUT 等) を
+# 考慮し、宛先と同じディレクトリの一時ファイルへコピーしてから mv する。
+install_output() {
+  src=$1
+  dst=$2
+  dst_dir=$(dirname "$dst")
+  attempt=1
+  while [ "$attempt" -le 5 ]; do
+    tmp="$dst_dir/.dt-ultrahdr.$$.$attempt.tmp"
+    if cp "$src" "$tmp" 2>/dev/null && mv -f "$tmp" "$dst" 2>/dev/null; then
+      return 0
+    fi
+    rm -f "$tmp" 2>/dev/null || true
+    if [ "$attempt" -lt 5 ]; then
+      printf '%s: 警告: 出力先 %s への書き込みに失敗しました。%s 秒後に再試行します (%s/5)\n' \
+        "$PROG" "$dst" "$attempt" "$((attempt + 1))" >&2
+      sleep "$attempt"
+    fi
+    attempt=$((attempt + 1))
+  done
+  return 1
+}
+
 # ------------------------------------------------------- 最終出力
 # Ultra HDR は SDR ベース JPEG と PQ HDR raw を ultrahdr_app で結合し、
 # ゲインマップ付き JPEG にする。sRGB はベース JPEG、hdr10 は PNG をそのまま使う。
@@ -2436,7 +2459,7 @@ fi
 if [ "$OUTPUT_MODE" != "hdr10" ]; then
   copy_exif "$INPUT" "$FINAL_TMP" "$W" "$H"
 fi
-mv -f "$FINAL_TMP" "$OUTPUT" || die "最終画像を $OUTPUT へ移動できませんでした"
+install_output "$FINAL_TMP" "$OUTPUT" || die "最終画像を $OUTPUT へ書き出せませんでした"
 
 if [ "$OUTPUT_MODE" = "ultrahdr" ]; then
   printf '%s を書き出しました (%sx%s, Ultra HDR JPEG, Display P3, EV=%s, ローカルトーン=%s, コントラスト=%s, 彩度=%s, レンズ=%s)\n' \

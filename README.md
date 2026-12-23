@@ -64,6 +64,10 @@ libultrahdr の `ultrahdr_app` で Ultra HDR を生成します。
 | DT_IMAGE | ローカルまたは GHCR | docker-run.sh が使用する Docker イメージ（既定はローカルの dt-ultrahdr、無ければ ghcr.io/u0reo/dt-ultrahdr） |
 | DT_DISK_TMP | 0 | docker-run.sh で 1 にすると、TMPDIR 未指定時は /var/tmp 配下の一時ディレクトリをコンテナの /tmp にマウントする |
 
+出力先が CIFS などのネットワークファイルシステムの場合、最終出力は宛先と同じ
+ディレクトリの一時ファイルへコピーしてから置き換えます。CIFS で一時的に起きる
+`ENOENT` / `ESTALE` / `ETIMEDOUT` などは短い間隔を空けて数回再試行します。
+
 `HDR_MAX_NITS=auto`（既定）は、ゲインマップ生成と同じ
 `GAINMAP_SCALE`×`GAINMAP_SCALE` のブロック平均で HDR 実効ピーク輝度（最大 RGB）を
 求め、1000 nit 単位で切り上げたうえでさらに 1000 nit を加えた値をターゲット表示ピーク
