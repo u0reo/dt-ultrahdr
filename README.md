@@ -119,8 +119,9 @@ OUTPUT_MODE=hdr10 ./dt-ultrahdr.py input.dng frame_0001.png
 - `HDR_MAX_NITS=auto` は 10000 nit 上限で保持し、実際のピーク nit を表示します。
   出力を 1000 nit 級に抑えたい場合は `HDR_MAX_NITS=1000` を指定します
 
-ffmpeg での HDR10 動画化（30fps 固定、表示ペースは `-framerate` で調整）、
-Docker 版 ffmpeg のコマンドは [TIMELAPSE.md](TIMELAPSE.md) を参照してください。
+ffmpeg での HDR10 動画化は `timelapse.sh` を使います（解像度は入力のまま、
+30fps 出力、VBV で容量上限、レベルは自動選択）。使い方と SDR の手順は
+[TIMELAPSE.md](TIMELAPSE.md) を参照してください。
 
 ## Docker で使う（推奨）
 
