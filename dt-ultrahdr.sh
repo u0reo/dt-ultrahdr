@@ -70,6 +70,13 @@ NOISE_REDUCTION で有効にします。
                          (撮影時の露出補正) を exiftool で読み取って適用する。
                          数値を明示すると上書き。例: -1, 0.7, +2
                          exiftool がない場合は auto -> 0 にフォールバック。
+  CAMERA_LOOK=off        Sony の撮影時設定を近似反映: off / auto / sony
+                         auto は Sony RAW の DRO (DynamicRangeOptimizer) と
+                         CreativeStyle を読み、露出・コントラスト・彩度・
+                         シャドウ・ハイライトへ近似マッピングします。sony は
+                         非 Sony でも警告を出して未適用にします。完全再現では
+                         なく、明示した EXPOSURE_EV/CONTRAST/SATURATION/
+                         SHADOWS/HIGHLIGHTS は上書きしません (exiftool 必要)。
   LOCAL_TONE_STRENGTH=0  ローカルトーン補正の強さ 0..1
                          (局所的な明暗補正。暗部を持ち上げ明部を抑える。
                           0 = オフ推奨。既存の実装はローカル平均で正規化するため、
@@ -146,6 +153,7 @@ NOISE_REDUCTION で有効にします。
   ./dt-ultrahdr.sh photo.arw photo.uhdr.jpg
   EXPOSURE_EV=-0.7 LOCAL_TONE_STRENGTH=0.2 ./dt-ultrahdr.sh photo.arw out.jpg
   OUTPUT_MODE=srgb ./dt-ultrahdr.sh photo.arw photo_instagram.jpg
+  CAMERA_LOOK=auto OUTPUT_MODE=srgb ./dt-ultrahdr.sh photo.arw camera_look.jpg
   OUTPUT_MODE=hdr10 ./dt-ultrahdr.sh photo.arw frame_0001.png
   LENS_PROFILE=none ./dt-ultrahdr.sh photo.arw out.jpg
   LENS_PROFILE=embedded ./dt-ultrahdr.sh sigma14.arw out.jpg
@@ -204,6 +212,20 @@ INPUT=$1
 OUTPUT=$2
 
 # ------------------------------------------------------------ 環境変数
+# CAMERA_LOOK の近似で上書きしないよう、ユーザーが明示したトーン設定を
+# 既定値代入の前に記録する。
+EXPLICIT_CAMERA_OPTS=""
+for v in CONTRAST SATURATION SHADOWS HIGHLIGHTS; do
+  eval "is_set=\${$v+x}"
+  if [ "$is_set" = "x" ]; then
+    EXPLICIT_CAMERA_OPTS="${EXPLICIT_CAMERA_OPTS:+$EXPLICIT_CAMERA_OPTS,}$v"
+  fi
+done
+eval "is_set=\${EXPOSURE_EV+x}"
+if [ "$is_set" = "x" ] && [ "$EXPOSURE_EV" != "auto" ]; then
+  EXPLICIT_CAMERA_OPTS="${EXPLICIT_CAMERA_OPTS:+$EXPLICIT_CAMERA_OPTS,}EXPOSURE_EV"
+fi
+
 EXPOSURE_EV=${EXPOSURE_EV:-auto}
 LOCAL_TONE_STRENGTH=${LOCAL_TONE_STRENGTH:-0}
 CONTRAST=${CONTRAST:-1.0}
@@ -214,6 +236,7 @@ WHITES=${WHITES:-0}
 BLACKS=${BLACKS:-0}
 CLARITY=${CLARITY:-0}
 DEHAZE=${DEHAZE:-0}
+CAMERA_LOOK=${CAMERA_LOOK:-off}
 WB_TEMPERATURE=${WB_TEMPERATURE:-auto}
 WB_TINT=${WB_TINT:-1.0}
 NOISE_REDUCTION=${NOISE_REDUCTION:-0}
@@ -257,6 +280,11 @@ if [ "$EXPOSURE_EV" = "auto" ]; then
   esac
 fi
 
+CAMERA_LOOK=$(printf '%s' "$CAMERA_LOOK" | tr '[:upper:]' '[:lower:]')
+case "$CAMERA_LOOK" in
+  off|auto|sony) ;;
+  *) die "CAMERA_LOOK は 'off'、'auto'、'sony' を指定してください (指定値: $CAMERA_LOOK)" ;;
+esac
 validate_range EXPOSURE_EV "$EXPOSURE_EV" -10 10
 validate_range LOCAL_TONE_STRENGTH "$LOCAL_TONE_STRENGTH" 0 1
 validate_range CONTRAST "$CONTRAST" 0 2
@@ -872,11 +900,6 @@ else
   BASE_ICC=$TMP/SmallSRGB.icc
 fi
 
-if [ "$VERBOSE" = "1" ]; then
-  printf '%s: トーンマップ (EV=%s, ローカルトーン=%s, コントラスト=%s, 彩度=%s, シャドウ=%s, ハイライト=%s, 白=%s, 黒=%s, 明瞭度=%s, かすみ=%s, WB=%sK tint=%s, NR=%s/%s/%s, 出力=%s)\n' \
-    "$PROG" "$EXPOSURE_EV" "$LOCAL_TONE_STRENGTH" "$CONTRAST" "$SATURATION" "$SHADOWS" "$HIGHLIGHTS" "$WHITES" "$BLACKS" "$CLARITY" "$DEHAZE" "$WB_TEMP_PY" "$WB_TINT" "$NOISE_REDUCTION" "$NR_EDGE" "$NR_COLOR" "$OUTPUT_MODE" >&2
-fi
-
 if ! python3 - \
   --pfm "$TMP/scene.pfm" \
   --input "$INPUT" \
@@ -885,6 +908,8 @@ if ! python3 - \
   --out-hdr10 "$TMP/hdr10.png" \
   --mode "$OUTPUT_MODE" \
   --ev "$EXPOSURE_EV" \
+  --camera-look "$CAMERA_LOOK" \
+  --camera-explicit "$EXPLICIT_CAMERA_OPTS" \
   --local-tone "$LOCAL_TONE_STRENGTH" \
   --contrast "$CONTRAST" \
   --saturation "$SATURATION" \
@@ -911,6 +936,7 @@ if ! python3 - \
   --dims "$TMP/dims" \
   --meta-out "$TMP/meta" \
   --comment-out "$TMP/exif_comment.txt" \
+  --resolved-out "$TMP/resolved" \
   --verbose "$VERBOSE" \
   --threads "$THREADS" <<'PYEOF'
 import argparse
@@ -1665,6 +1691,189 @@ def detect_lens_application(input_path, lens_profile, lens_camera=""):
     return "none"
 
 
+# Sony CreativeStyle の近似値: (基本コントラスト, 基本彩度, 基本露出ブースト EV)。
+# 撮影時の CreativeStyle は非公開のトーンカーブなので、ここでは既存の
+# トーン操作 (EV/CONTRAST/SATURATION/SHADOWS/HIGHLIGHTS) で近似する。
+_SONY_CREATIVE_STYLE_LOOKS = {
+    "standard": (0.35, 1.00, 0.90),
+    "adobe rgb": (0.35, 1.00, 0.90),
+    "real": (0.35, 1.00, 0.90),
+    "neutral": (0.25, 0.95, 0.90),
+    "vivid": (0.55, 1.15, 0.90),
+    "vivid 2": (0.55, 1.15, 0.90),
+    "portrait": (0.25, 1.00, 0.90),
+    "landscape": (0.45, 1.10, 0.90),
+    "sunset": (0.35, 1.15, 0.90),
+    "night view/portrait": (0.35, 1.00, 1.00),
+    "nightview": (0.35, 1.00, 1.00),
+    "night view": (0.35, 1.00, 1.00),
+    "b&w": (0.45, 0.00, 0.90),
+    "bw": (0.45, 0.00, 0.90),
+    "sepia": (0.35, 0.00, 0.90),
+    "clear": (0.45, 1.05, 0.90),
+    "deep": (0.60, 1.05, 0.90),
+    "light": (0.20, 0.95, 0.90),
+    "autumn leaves": (0.40, 1.15, 0.90),
+    "autumnleaves": (0.40, 1.15, 0.90),
+    "fl": (0.45, 1.00, 0.90),
+    "in": (0.15, 0.90, 0.90),
+    "sh": (0.25, 1.05, 0.95),
+}
+
+
+def _camera_int(value, default=None):
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (int, float)):
+        return int(round(value))
+    try:
+        return int(round(float(str(value).strip().split()[0])))
+    except (TypeError, ValueError, IndexError):
+        return default
+
+
+def _sony_dro_look(value):
+    """DynamicRangeOptimizer の値から (EV加算, シャドウ, ハイライト, 名前) を得る。"""
+    code = _camera_int(value, 0)
+    if code == 1:  # Standard
+        return 0.15, 20.0, -4.0, "Standard"
+    if code in (2, 3):  # Advanced Auto / Auto
+        return 0.45, 48.0, -13.0, "Auto"
+    if 8 <= code <= 12:  # Advanced Lv1..Lv5
+        level = code - 7
+        return 0.09 * level, 10.0 * level, -2.6 * level, "Lv%d" % level
+    if 16 <= code <= 20:  # Lv1..Lv5
+        level = code - 15
+        return 0.09 * level, 10.0 * level, -2.6 * level, "Lv%d" % level
+    if code == 0:
+        return 0.0, 0.0, 0.0, "Off"
+    return 0.0, 0.0, 0.0, "Unknown(%d)" % code
+
+
+def _camera_warn(message):
+    print("%s: 警告: %s" % (globals().get("PROG", "dt-ultrahdr"), message),
+          file=sys.stderr)
+
+
+def resolve_camera_look(input_path, camera_look, explicit_names, verbose=False):
+    """Sony のカメラ設定を読み、既存トーン操作への近似値を返す。
+
+    CAMERA_LOOK=off なら None。explicit_names に含まれるオプションは
+    ユーザー指定を優先するため updates に含めない。
+    カメラ JPEG の完全再現ではなく、DRO と CreativeStyle の近似。
+    """
+    mode = (camera_look or "off").strip().lower()
+    if mode == "off":
+        return None
+    exiftool = shutil.which("exiftool")
+    if not exiftool:
+        if mode == "sony":
+            _camera_warn("exiftool がないため CAMERA_LOOK=%s を適用しません" % mode)
+        else:
+            log(verbose, "exiftool がないため CAMERA_LOOK=auto を適用しません")
+        return None
+    cmd = [
+        exiftool, "-j", "-s", "-n",
+        "-Make", "-DynamicRangeOptimizer", "-CreativeStyle",
+        "-Contrast", "-Saturation", "-Sharpness", "-Brightness",
+        "-PictureProfile", "-PictureEffect", input_path,
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if res.returncode != 0 or not res.stdout.strip():
+            info = None
+        else:
+            info = json.loads(res.stdout)
+            info = info[0] if isinstance(info, list) and info else None
+    except (OSError, ValueError, TypeError):
+        info = None
+    if info is None:
+        if mode == "sony":
+            _camera_warn("Sony のカメラ設定を読み取れないため CAMERA_LOOK=%s を適用しません"
+                         % mode)
+        else:
+            log(verbose, "Sony のカメラ設定が無いため CAMERA_LOOK=auto を適用しません")
+        return None
+    make = str(info.get("Make", "")).strip()
+    if not make.upper().startswith("SONY"):
+        if mode == "sony":
+            _camera_warn("Sony 以外のカメラのため CAMERA_LOOK=%s を適用しません" % mode)
+        else:
+            log(verbose, "Sony 以外のカメラのため CAMERA_LOOK=auto を適用しません")
+        return None
+    dro_raw = info.get("DynamicRangeOptimizer")
+    style_raw = info.get("CreativeStyle")
+    if dro_raw is None and style_raw is None:
+        if mode == "sony":
+            _camera_warn("Sony の DRO/CreativeStyle が見つからないため "
+                         "CAMERA_LOOK=%s を適用しません" % mode)
+        else:
+            log(verbose, "Sony の DRO/CreativeStyle が無いため CAMERA_LOOK=auto を適用しません")
+        return None
+
+    style = str(style_raw).strip() if style_raw is not None else "Standard"
+    style_key = style.lower()
+    if style_key not in _SONY_CREATIVE_STYLE_LOOKS:
+        message = "未対応の CreativeStyle=%s を Standard 相当で近似します" % style
+        if mode == "sony":
+            _camera_warn(message)
+        else:
+            log(verbose, message)
+        style_key = "standard"
+    base_contrast, base_saturation, style_ev = _SONY_CREATIVE_STYLE_LOOKS[style_key]
+    contrast_adj = _camera_int(info.get("Contrast"), 0)
+    saturation_adj = _camera_int(info.get("Saturation"), 0)
+    contrast = base_contrast + max(-5, min(5, contrast_adj)) * 0.12
+    contrast = max(0.0, min(2.0, contrast))
+    if base_saturation <= 0.0:
+        saturation = 0.0
+    else:
+        saturation = base_saturation + max(-5, min(5, saturation_adj)) * 0.06
+        saturation = max(0.0, min(2.0, saturation))
+    dro_ev, shadows, highlights, dro_name = _sony_dro_look(dro_raw)
+    ev_add = style_ev + dro_ev
+
+    pp = _camera_int(info.get("PictureProfile"), 0)
+    if pp not in (0, 1, 3, 4, 5, 6, 7, 8, 9, 36):
+        _camera_warn("PictureProfile=%s は未対応のため Standard 相当で近似します" % pp)
+    pe = _camera_int(info.get("PictureEffect"), 0)
+    if pe:
+        _camera_warn("PictureEffect=%s は未対応のため無視します" % pe)
+
+    if verbose:
+        log(True, "Sony カメラ設定: DRO=%s(%s), CreativeStyle=%s, "
+            "Contrast=%s, Saturation=%s, Sharpness=%s, Brightness=%s"
+            % (dro_name, dro_raw, style, info.get("Contrast"),
+               info.get("Saturation"), info.get("Sharpness"),
+               info.get("Brightness")))
+    updates = {}
+    if "EXPOSURE_EV" not in explicit_names:
+        updates["ev_delta"] = ev_add
+    if "CONTRAST" not in explicit_names:
+        updates["contrast"] = contrast
+    if "SATURATION" not in explicit_names:
+        updates["saturation"] = saturation
+    if "SHADOWS" not in explicit_names:
+        updates["shadows"] = shadows
+    if "HIGHLIGHTS" not in explicit_names:
+        updates["highlights"] = highlights
+    return {
+        "mode": mode,
+        "applied": "sony",
+        "style": style,
+        "dro_name": dro_name,
+        "dro_code": dro_raw,
+        "ev_add": ev_add,
+        "contrast": contrast,
+        "saturation": saturation,
+        "shadows": shadows,
+        "highlights": highlights,
+        "updates": updates,
+    }
+
+
 def build_params_comment(output_mode, ev, local_tone, contrast, saturation,
                          lens_profile, lens_camera, lens_applied,
                          hdr_max_nits, max_dim, jpeg_quality,
@@ -1673,7 +1882,9 @@ def build_params_comment(output_mode, ev, local_tone, contrast, saturation,
                          shadows=0.0, highlights=0.0, whites=0.0, blacks=0.0,
                          clarity=0.0, dehaze=0.0,
                          wb_temperature='auto', wb_tint=1.0,
-                         noise_reduction=0.0, nr_edge=50.0, nr_color=50.0):
+                         noise_reduction=0.0, nr_edge=50.0, nr_color=50.0,
+                         camera_look='off', camera_look_applied='off',
+                         camera_style='', camera_dro=''):
     """出力 JPEG/PNG に記録する適用オプション (key=value,...)。"""
     hdr_params = [('hdr_max_nits', 'auto' if hdr_auto else float(hdr_max_nits))]
     if hdr_auto and hdr_effective_nits is not None:
@@ -1710,6 +1921,14 @@ def build_params_comment(output_mode, ev, local_tone, contrast, saturation,
         ('gainmap_quality', int(gainmap_quality)),
         ('gainmap_scale', int(gainmap_scale)),
     ]
+    if str(camera_look or 'off').strip().lower() != 'off':
+        # CAMERA_LOOK=off では従来と同じ UserComment を保つ。
+        params.extend([
+            ('camera_look', camera_look),
+            ('camera_look_applied', camera_look_applied),
+            ('camera_style', camera_style),
+            ('camera_dro', camera_dro),
+        ])
     return ','.join('%s=%s' % (k, v) for k, v in params)
 
 
@@ -2234,6 +2453,8 @@ def main():
     ap.add_argument('--out-hdr10', required=True)
     ap.add_argument('--mode', choices=('ultrahdr', 'srgb', 'hdr10'), required=True)
     ap.add_argument('--ev', type=float, required=True)
+    ap.add_argument('--camera-look', choices=('off', 'auto', 'sony'), default='off')
+    ap.add_argument('--camera-explicit', default='')
     ap.add_argument('--local-tone', type=float, required=True)
     ap.add_argument('--contrast', type=float, required=True)
     ap.add_argument('--saturation', type=float, required=True)
@@ -2260,10 +2481,35 @@ def main():
     ap.add_argument('--dims', required=True)
     ap.add_argument('--meta-out', required=True)
     ap.add_argument('--comment-out', required=True)
+    ap.add_argument('--resolved-out', required=True)
     ap.add_argument('--verbose', type=int, default=0)
     ap.add_argument('--threads', type=int, default=1)
     args = ap.parse_args()
     try:
+        explicit_camera_opts = {
+            name for name in args.camera_explicit.split(',') if name}
+        camera_info = resolve_camera_look(
+            args.input_path, args.camera_look, explicit_camera_opts,
+            bool(args.verbose))
+        if camera_info:
+            updates = camera_info['updates']
+            if 'ev_delta' in updates:
+                args.ev += updates['ev_delta']
+            if 'contrast' in updates:
+                args.contrast = updates['contrast']
+            if 'saturation' in updates:
+                args.saturation = updates['saturation']
+            if 'shadows' in updates:
+                args.shadows = updates['shadows']
+            if 'highlights' in updates:
+                args.highlights = updates['highlights']
+            if not (-10.0 <= args.ev <= 10.0):
+                raise ValueError(
+                    'CAMERA_LOOK 適用後の EXPOSURE_EV が [-10, 10] の範囲外になります '
+                    '(指定値: %s)' % args.ev)
+        camera_look_applied = camera_info['applied'] if camera_info else 'off'
+        camera_style = camera_info['style'] if camera_info else ''
+        camera_dro = camera_info['dro_name'] if camera_info else ''
         lens_applied = detect_lens_application(
             args.input_path, args.lens_profile, args.lens_camera)
         log(args.verbose, 'レンズ補正: 指定=%s, 適用=%s'
@@ -2280,7 +2526,10 @@ def main():
                 clarity=args.clarity, dehaze=args.dehaze,
                 wb_temperature=args.wb_temperature, wb_tint=args.wb_tint,
                 noise_reduction=args.noise_reduction, nr_edge=args.nr_edge,
-                nr_color=args.nr_color)
+                nr_color=args.nr_color,
+                camera_look=args.camera_look,
+                camera_look_applied=camera_look_applied,
+                camera_style=camera_style, camera_dro=camera_dro)
         else:
             args.comment = None
         CW, CH, hdr_peak_nits = process(args)
@@ -2303,7 +2552,10 @@ def main():
             clarity=args.clarity, dehaze=args.dehaze,
             wb_temperature=args.wb_temperature, wb_tint=args.wb_tint,
             noise_reduction=args.noise_reduction, nr_edge=args.nr_edge,
-            nr_color=args.nr_color)
+            nr_color=args.nr_color,
+            camera_look=args.camera_look,
+            camera_look_applied=camera_look_applied,
+            camera_style=camera_style, camera_dro=camera_dro)
         with open(args.dims, 'w') as f:
             f.write('%d %d\n' % (CW, CH))
         with open(args.meta_out, 'w') as f:
@@ -2312,6 +2564,11 @@ def main():
                 f.write('%g\n' % hdr_effective_nits)
         with open(args.comment_out, 'w', encoding='utf-8') as f:
             f.write(comment + '\n')
+        with open(args.resolved_out, 'w') as f:
+            f.write('%s %s %s %s %s\n' % tuple(
+                '%.9g' % x for x in (
+                    args.ev, args.contrast, args.saturation,
+                    args.shadows, args.highlights)))
     except Exception as exc:
         if args.verbose:
             import traceback
@@ -2332,6 +2589,12 @@ fi
 read -r W H < "$TMP/dims" || die "画像サイズを読み取れませんでした"
 case "$W" in ''|*[!0-9]*) die "プロセッサから不正な幅が返されました: $W" ;; esac
 case "$H" in ''|*[!0-9]*) die "プロセッサから不正な高さが返されました: $H" ;; esac
+read -r EXPOSURE_EV CONTRAST SATURATION SHADOWS HIGHLIGHTS < "$TMP/resolved" \
+  || die "トーンマップ設定を読み取れませんでした"
+if [ "$VERBOSE" = "1" ]; then
+  printf '%s: トーンマップ (EV=%s, ローカルトーン=%s, コントラスト=%s, 彩度=%s, シャドウ=%s, ハイライト=%s, 白=%s, 黒=%s, 明瞭度=%s, かすみ=%s, WB=%sK tint=%s, NR=%s/%s/%s, 出力=%s)\n' \
+    "$PROG" "$EXPOSURE_EV" "$LOCAL_TONE_STRENGTH" "$CONTRAST" "$SATURATION" "$SHADOWS" "$HIGHLIGHTS" "$WHITES" "$BLACKS" "$CLARITY" "$DEHAZE" "$WB_TEMP_PY" "$WB_TINT" "$NOISE_REDUCTION" "$NR_EDGE" "$NR_COLOR" "$OUTPUT_MODE" >&2
+fi
 HDR_PEAK_NITS=$(awk 'NR == 1 { print; exit }' "$TMP/meta")
 HDR_EFFECTIVE_NITS=$(awk 'NR == 2 { print; exit }' "$TMP/meta")
 

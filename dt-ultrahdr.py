@@ -350,6 +350,13 @@ NOISE_REDUCTION で有効にします。
                          (撮影時の露出補正) を exiftool で読み取って適用する。
                          数値を明示すると上書き。例: -1, 0.7, +2
                          exiftool がない場合は auto -> 0 にフォールバック。
+  CAMERA_LOOK=off        Sony の撮影時設定を近似反映: off / auto / sony
+                         auto は Sony RAW の DRO (DynamicRangeOptimizer) と
+                         CreativeStyle を読み、露出・コントラスト・彩度・
+                         シャドウ・ハイライトへ近似マッピングします。sony は
+                         非 Sony でも警告を出して未適用にします。完全再現では
+                         なく、明示した EXPOSURE_EV/CONTRAST/SATURATION/
+                         SHADOWS/HIGHLIGHTS は上書きしません (exiftool 必要)。
   LOCAL_TONE_STRENGTH=0  ローカルトーン補正の強さ 0..1
                          (局所的な明暗補正。暗部を持ち上げ明部を抑える。
                           0 = オフ推奨。既存の実装はローカル平均で正規化するため、
@@ -418,6 +425,7 @@ NOISE_REDUCTION で有効にします。
   ./dt-ultrahdr.py photo.arw photo.uhdr.jpg
   EXPOSURE_EV=-0.7 LOCAL_TONE_STRENGTH=0.2 ./dt-ultrahdr.py photo.arw out.jpg
   OUTPUT_MODE=srgb ./dt-ultrahdr.py photo.arw photo_instagram.jpg
+  CAMERA_LOOK=auto OUTPUT_MODE=srgb ./dt-ultrahdr.py photo.arw camera_look.jpg
   OUTPUT_MODE=hdr10 ./dt-ultrahdr.py photo.arw frame_0001.png
   LENS_PROFILE=none ./dt-ultrahdr.py photo.arw out.jpg
   LENS_PROFILE=embedded ./dt-ultrahdr.py sigma14.arw out.jpg
@@ -1429,6 +1437,189 @@ def detect_lens_application(input_path, lens_profile, lens_camera=""):
     return "none"
 
 
+# Sony CreativeStyle の近似値: (基本コントラスト, 基本彩度, 基本露出ブースト EV)。
+# 撮影時の CreativeStyle は非公開のトーンカーブなので、ここでは既存の
+# トーン操作 (EV/CONTRAST/SATURATION/SHADOWS/HIGHLIGHTS) で近似する。
+_SONY_CREATIVE_STYLE_LOOKS = {
+    "standard": (0.35, 1.00, 0.90),
+    "adobe rgb": (0.35, 1.00, 0.90),
+    "real": (0.35, 1.00, 0.90),
+    "neutral": (0.25, 0.95, 0.90),
+    "vivid": (0.55, 1.15, 0.90),
+    "vivid 2": (0.55, 1.15, 0.90),
+    "portrait": (0.25, 1.00, 0.90),
+    "landscape": (0.45, 1.10, 0.90),
+    "sunset": (0.35, 1.15, 0.90),
+    "night view/portrait": (0.35, 1.00, 1.00),
+    "nightview": (0.35, 1.00, 1.00),
+    "night view": (0.35, 1.00, 1.00),
+    "b&w": (0.45, 0.00, 0.90),
+    "bw": (0.45, 0.00, 0.90),
+    "sepia": (0.35, 0.00, 0.90),
+    "clear": (0.45, 1.05, 0.90),
+    "deep": (0.60, 1.05, 0.90),
+    "light": (0.20, 0.95, 0.90),
+    "autumn leaves": (0.40, 1.15, 0.90),
+    "autumnleaves": (0.40, 1.15, 0.90),
+    "fl": (0.45, 1.00, 0.90),
+    "in": (0.15, 0.90, 0.90),
+    "sh": (0.25, 1.05, 0.95),
+}
+
+
+def _camera_int(value, default=None):
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (int, float)):
+        return int(round(value))
+    try:
+        return int(round(float(str(value).strip().split()[0])))
+    except (TypeError, ValueError, IndexError):
+        return default
+
+
+def _sony_dro_look(value):
+    """DynamicRangeOptimizer の値から (EV加算, シャドウ, ハイライト, 名前) を得る。"""
+    code = _camera_int(value, 0)
+    if code == 1:  # Standard
+        return 0.15, 20.0, -4.0, "Standard"
+    if code in (2, 3):  # Advanced Auto / Auto
+        return 0.45, 48.0, -13.0, "Auto"
+    if 8 <= code <= 12:  # Advanced Lv1..Lv5
+        level = code - 7
+        return 0.09 * level, 10.0 * level, -2.6 * level, "Lv%d" % level
+    if 16 <= code <= 20:  # Lv1..Lv5
+        level = code - 15
+        return 0.09 * level, 10.0 * level, -2.6 * level, "Lv%d" % level
+    if code == 0:
+        return 0.0, 0.0, 0.0, "Off"
+    return 0.0, 0.0, 0.0, "Unknown(%d)" % code
+
+
+def _camera_warn(message):
+    print("%s: 警告: %s" % (globals().get("PROG", "dt-ultrahdr"), message),
+          file=sys.stderr)
+
+
+def resolve_camera_look(input_path, camera_look, explicit_names, verbose=False):
+    """Sony のカメラ設定を読み、既存トーン操作への近似値を返す。
+
+    CAMERA_LOOK=off なら None。explicit_names に含まれるオプションは
+    ユーザー指定を優先するため updates に含めない。
+    カメラ JPEG の完全再現ではなく、DRO と CreativeStyle の近似。
+    """
+    mode = (camera_look or "off").strip().lower()
+    if mode == "off":
+        return None
+    exiftool = shutil.which("exiftool")
+    if not exiftool:
+        if mode == "sony":
+            _camera_warn("exiftool がないため CAMERA_LOOK=%s を適用しません" % mode)
+        else:
+            log(verbose, "exiftool がないため CAMERA_LOOK=auto を適用しません")
+        return None
+    cmd = [
+        exiftool, "-j", "-s", "-n",
+        "-Make", "-DynamicRangeOptimizer", "-CreativeStyle",
+        "-Contrast", "-Saturation", "-Sharpness", "-Brightness",
+        "-PictureProfile", "-PictureEffect", input_path,
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if res.returncode != 0 or not res.stdout.strip():
+            info = None
+        else:
+            info = json.loads(res.stdout)
+            info = info[0] if isinstance(info, list) and info else None
+    except (OSError, ValueError, TypeError):
+        info = None
+    if info is None:
+        if mode == "sony":
+            _camera_warn("Sony のカメラ設定を読み取れないため CAMERA_LOOK=%s を適用しません"
+                         % mode)
+        else:
+            log(verbose, "Sony のカメラ設定が無いため CAMERA_LOOK=auto を適用しません")
+        return None
+    make = str(info.get("Make", "")).strip()
+    if not make.upper().startswith("SONY"):
+        if mode == "sony":
+            _camera_warn("Sony 以外のカメラのため CAMERA_LOOK=%s を適用しません" % mode)
+        else:
+            log(verbose, "Sony 以外のカメラのため CAMERA_LOOK=auto を適用しません")
+        return None
+    dro_raw = info.get("DynamicRangeOptimizer")
+    style_raw = info.get("CreativeStyle")
+    if dro_raw is None and style_raw is None:
+        if mode == "sony":
+            _camera_warn("Sony の DRO/CreativeStyle が見つからないため "
+                         "CAMERA_LOOK=%s を適用しません" % mode)
+        else:
+            log(verbose, "Sony の DRO/CreativeStyle が無いため CAMERA_LOOK=auto を適用しません")
+        return None
+
+    style = str(style_raw).strip() if style_raw is not None else "Standard"
+    style_key = style.lower()
+    if style_key not in _SONY_CREATIVE_STYLE_LOOKS:
+        message = "未対応の CreativeStyle=%s を Standard 相当で近似します" % style
+        if mode == "sony":
+            _camera_warn(message)
+        else:
+            log(verbose, message)
+        style_key = "standard"
+    base_contrast, base_saturation, style_ev = _SONY_CREATIVE_STYLE_LOOKS[style_key]
+    contrast_adj = _camera_int(info.get("Contrast"), 0)
+    saturation_adj = _camera_int(info.get("Saturation"), 0)
+    contrast = base_contrast + max(-5, min(5, contrast_adj)) * 0.12
+    contrast = max(0.0, min(2.0, contrast))
+    if base_saturation <= 0.0:
+        saturation = 0.0
+    else:
+        saturation = base_saturation + max(-5, min(5, saturation_adj)) * 0.06
+        saturation = max(0.0, min(2.0, saturation))
+    dro_ev, shadows, highlights, dro_name = _sony_dro_look(dro_raw)
+    ev_add = style_ev + dro_ev
+
+    pp = _camera_int(info.get("PictureProfile"), 0)
+    if pp not in (0, 1, 3, 4, 5, 6, 7, 8, 9, 36):
+        _camera_warn("PictureProfile=%s は未対応のため Standard 相当で近似します" % pp)
+    pe = _camera_int(info.get("PictureEffect"), 0)
+    if pe:
+        _camera_warn("PictureEffect=%s は未対応のため無視します" % pe)
+
+    if verbose:
+        log(True, "Sony カメラ設定: DRO=%s(%s), CreativeStyle=%s, "
+            "Contrast=%s, Saturation=%s, Sharpness=%s, Brightness=%s"
+            % (dro_name, dro_raw, style, info.get("Contrast"),
+               info.get("Saturation"), info.get("Sharpness"),
+               info.get("Brightness")))
+    updates = {}
+    if "EXPOSURE_EV" not in explicit_names:
+        updates["ev_delta"] = ev_add
+    if "CONTRAST" not in explicit_names:
+        updates["contrast"] = contrast
+    if "SATURATION" not in explicit_names:
+        updates["saturation"] = saturation
+    if "SHADOWS" not in explicit_names:
+        updates["shadows"] = shadows
+    if "HIGHLIGHTS" not in explicit_names:
+        updates["highlights"] = highlights
+    return {
+        "mode": mode,
+        "applied": "sony",
+        "style": style,
+        "dro_name": dro_name,
+        "dro_code": dro_raw,
+        "ev_add": ev_add,
+        "contrast": contrast,
+        "saturation": saturation,
+        "shadows": shadows,
+        "highlights": highlights,
+        "updates": updates,
+    }
+
+
 def build_params_comment(output_mode, ev, local_tone, contrast, saturation,
                          lens_profile, lens_camera, lens_applied,
                          hdr_max_nits, max_dim, jpeg_quality,
@@ -1437,7 +1628,9 @@ def build_params_comment(output_mode, ev, local_tone, contrast, saturation,
                          shadows=0.0, highlights=0.0, whites=0.0, blacks=0.0,
                          clarity=0.0, dehaze=0.0,
                          wb_temperature="auto", wb_tint=1.0,
-                         noise_reduction=0.0, nr_edge=50.0, nr_color=50.0):
+                         noise_reduction=0.0, nr_edge=50.0, nr_color=50.0,
+                         camera_look="off", camera_look_applied="off",
+                         camera_style="", camera_dro=""):
     """出力 JPEG の EXIF UserComment に記録する適用オプション (key=value,...)。"""
     hdr_params = [("hdr_max_nits", "auto" if hdr_auto else float(hdr_max_nits))]
     if hdr_auto and hdr_effective_nits is not None:
@@ -1474,6 +1667,14 @@ def build_params_comment(output_mode, ev, local_tone, contrast, saturation,
         ("gainmap_quality", int(gainmap_quality)),
         ("gainmap_scale", int(gainmap_scale)),
     ]
+    if str(camera_look or "off").strip().lower() != "off":
+        # CAMERA_LOOK=off では従来と同じ UserComment を保つ。
+        params.extend([
+            ("camera_look", camera_look),
+            ("camera_look_applied", camera_look_applied),
+            ("camera_style", camera_style),
+            ("camera_dro", camera_dro),
+        ])
     return ",".join("%s=%s" % (k, v) for k, v in params)
 
 
@@ -2258,6 +2459,39 @@ def main(argv=None):
     if not (-10.0 <= ev <= 10.0):
         die("EXPOSURE_EV は [-10, 10] の範囲で指定してください (指定値: %s)" % ev)
 
+    # CAMERA_LOOK: Sony の DRO / CreativeStyle を既存のトーン操作へ近似反映。
+    # 明示した環境変数はユーザー指定として上書きしない。
+    camera_look = os.environ.get("CAMERA_LOOK", "off").strip().lower()
+    if camera_look not in ("off", "auto", "sony"):
+        die("CAMERA_LOOK は 'off'、'auto'、'sony' を指定してください "
+            "(指定値: %s)" % os.environ.get("CAMERA_LOOK", ""))
+    explicit_camera_opts = {
+        name for name in ("CONTRAST", "SATURATION", "SHADOWS", "HIGHLIGHTS")
+        if name in os.environ
+    }
+    if "EXPOSURE_EV" in os.environ and os.environ.get("EXPOSURE_EV") != "auto":
+        explicit_camera_opts.add("EXPOSURE_EV")
+    camera_info = resolve_camera_look(
+        input_path, camera_look, explicit_camera_opts, verbose)
+    if camera_info:
+        updates = camera_info["updates"]
+        if "ev_delta" in updates:
+            ev += updates["ev_delta"]
+        if "contrast" in updates:
+            contrast = updates["contrast"]
+        if "saturation" in updates:
+            saturation = updates["saturation"]
+        if "shadows" in updates:
+            shadows = updates["shadows"]
+        if "highlights" in updates:
+            highlights = updates["highlights"]
+        if not (-10.0 <= ev <= 10.0):
+            die("CAMERA_LOOK 適用後の EXPOSURE_EV が [-10, 10] の範囲外になります "
+                "(指定値: %s)" % ev)
+    camera_look_applied = camera_info["applied"] if camera_info else "off"
+    camera_style = camera_info["style"] if camera_info else ""
+    camera_dro = camera_info["dro_name"] if camera_info else ""
+
     # 依存チェック
     if not which("darktable-cli"):
         die("darktable をインストールしてください")
@@ -2401,7 +2635,10 @@ def main(argv=None):
                 blacks=blacks, clarity=clarity, dehaze=dehaze,
                 wb_temperature=wb_temperature, wb_tint=wb_tint,
                 noise_reduction=noise_reduction, nr_edge=nr_edge,
-                nr_color=nr_color)
+                nr_color=nr_color,
+                camera_look=camera_look,
+                camera_look_applied=camera_look_applied,
+                camera_style=camera_style, camera_dro=camera_dro)
         if verbose:
             log(True, "トーンマップ (EV=%s, ローカルトーン=%s, コントラスト=%s, 彩度=%s, "
                 "シャドウ=%s, ハイライト=%s, 白=%s, 黒=%s, 明瞭度=%s, かすみ=%s, "
@@ -2470,7 +2707,10 @@ def main(argv=None):
                 blacks=blacks, clarity=clarity, dehaze=dehaze,
                 wb_temperature=wb_temperature, wb_tint=wb_tint,
                 noise_reduction=noise_reduction, nr_edge=nr_edge,
-                nr_color=nr_color)
+                nr_color=nr_color,
+                camera_look=camera_look,
+                camera_look_applied=camera_look_applied,
+                camera_style=camera_style, camera_dro=camera_dro)
             copy_exif(input_path, final_file, W, H, verbose, comment,
                       exiftool_config)
 

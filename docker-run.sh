@@ -16,8 +16,8 @@
 ##   KEEP_TEMP=1        一時ファイルをコンテナ終了後もホスト側に保持する
 ##   ULTRAHDR_APP=<path> 使用する ultrahdr_app。コンテナ内蔵のバイナリを
 ##                      読み取り専用マウントで差し替える
-##   OUTPUT_MODE, EXPOSURE_EV, LOCAL_TONE_STRENGTH, CONTRAST, SATURATION,
-##   SHADOWS, HIGHLIGHTS, WHITES, BLACKS, CLARITY, DEHAZE,
+##   OUTPUT_MODE, EXPOSURE_EV, CAMERA_LOOK, LOCAL_TONE_STRENGTH, CONTRAST,
+##   SATURATION, SHADOWS, HIGHLIGHTS, WHITES, BLACKS, CLARITY, DEHAZE,
 ##   WB_TEMPERATURE, WB_TINT, NOISE_REDUCTION, NR_EDGE, NR_COLOR,
 ##   LENS_PROFILE, LENS_CAMERA, HDR_MAX_NITS, MAX_DIM, JPEG_QUALITY,
 ##   GAINMAP_QUALITY, GAINMAP_SCALE, THREADS, VERBOSE
@@ -25,6 +25,7 @@
 ## 例:
 ##   ./docker-run.sh photo.arw out.jpg
 ##   OUTPUT_MODE=srgb MAX_DIM=2048 ./docker-run.sh photo.arw out.jpg
+##   CAMERA_LOOK=auto OUTPUT_MODE=srgb ./docker-run.sh photo.arw out.jpg
 ##   OUTPUT_MODE=hdr10 ./docker-run.sh photo.dng frame_0001.png
 ##   DT_DISK_TMP=1 ./docker-run.sh photo.arw out.jpg
 ##   TMPDIR="$PWD/.tmp" KEEP_TEMP=1 ./docker-run.sh photo.arw out.jpg
@@ -165,7 +166,7 @@ fi
 # ホスト環境から既知の現像オプションをコンテナへ引き継ぐ
 # 変数名ごとにホスト側の値を確認し、設定済みの場合だけ -e に渡す
 for var in \
-  OUTPUT_MODE EXPOSURE_EV LOCAL_TONE_STRENGTH CONTRAST SATURATION \
+  OUTPUT_MODE EXPOSURE_EV CAMERA_LOOK LOCAL_TONE_STRENGTH CONTRAST SATURATION \
   SHADOWS HIGHLIGHTS WHITES BLACKS CLARITY DEHAZE \
   WB_TEMPERATURE WB_TINT NOISE_REDUCTION NR_EDGE NR_COLOR \
   LENS_PROFILE LENS_CAMERA HDR_MAX_NITS MAX_DIM \

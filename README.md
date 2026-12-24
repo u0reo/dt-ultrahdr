@@ -8,6 +8,7 @@ libultrahdr の `ultrahdr_app` で Ultra HDR を生成します。
 - ホワイトバランスは RAW の撮影時設定（as-shot）を使用（`WB_TEMPERATURE` で色温度を指定可能）
 - ノイズ軽減は `NOISE_REDUCTION` で有効化（輝度・色差のエッジ保存型 guided filter）
 - 露出補正は RAW の `ExposureCompensation` を自動適用（`EXPOSURE_EV=auto`）
+- `CAMERA_LOOK=auto` で Sony RAW の DRO / CreativeStyle を既存のトーン操作へ近似反映
 - レンズ補正は RAW 内蔵メタデータ優先、無ければ Lensfun にフォールバック
 - 出力は RAW の `DefaultCropOrigin` / `DefaultCropSize` でクロップし、`Orientation` の向きで保存
 - 元 RAW の標準 EXIF・GPS・Sony メーカーノートを出力 JPEG に引き継ぐ
@@ -15,7 +16,9 @@ libultrahdr の `ultrahdr_app` で Ultra HDR を生成します。
 - 適用オプションは EXIF `UserComment` に `key=value,key=value,...` 形式で記録
   （`lens_applied` に実際に使われたレンズ補正方式 `none` / `embedded` / `lensfun` を記録。
   `shadows` / `highlights` / `whites` / `blacks` / `clarity` / `dehaze`、
-  `wb_temperature` / `wb_tint`、`noise_reduction` / `nr_edge` / `nr_color` も記録）
+  `wb_temperature` / `wb_tint`、`noise_reduction` / `nr_edge` / `nr_color` も記録。
+  `CAMERA_LOOK` が `off` 以外のときは `camera_look` / `camera_look_applied` /
+  `camera_style` / `camera_dro` も記録）
 - ベース JPEG は 4:2:2・品質 95（`JPEG_QUALITY=95`）、ゲインマップは 1/4 スケール・品質 95
 
 ## 環境変数
@@ -30,6 +33,7 @@ libultrahdr の `ultrahdr_app` で Ultra HDR を生成します。
 | --- | --- | ---: | ---: | --- |
 | OUTPUT_MODE | ultrahdr | — | — | ultrahdr（Display P3 Ultra HDR JPEG）、srgb（SDR sRGB JPEG）、または hdr10（HDR10 動画用 16bit PQ/BT.2020 PNG） |
 | EXPOSURE_EV | auto | -10 | 10 | 露出補正（段）。auto は RAW の撮影時露出補正を適用、数値で上書き |
+| CAMERA_LOOK | off | — | — | Sony の DRO / CreativeStyle を近似反映。off / auto / sony（下記「Sony のカメラ設定を近似する」参照） |
 | LOCAL_TONE_STRENGTH | 0 | 0 | 1 | ローカルトーン補正（暗部を持ち上げ明部を抑える局所的な明暗補正）の強さ |
 | CONTRAST | 1.0 | 0 | 2 | S カーブの強さ（0 = なし、1 = 標準、2 = 強め） |
 | SATURATION | 1.0 | 0 | 2 | 彩度係数 |
@@ -310,6 +314,53 @@ OUTPUT_MODE=srgb MAX_DIM=2048 ./dt-ultrahdr.py input.ARW output_srgb.jpg
 ```
 
 `./dt-ultrahdr.py --help` で全オプションを確認できます。
+
+### Sony のカメラ設定を近似する (`CAMERA_LOOK`)
+
+カメラ現像 JPEG との差の大きな要因のひとつは、Sony の **DRO
+(DynamicRangeOptimizer)** と **CreativeStyle** が RAW 現像時に暗部〜中間調を
+持ち上げ、ハイライトを肩で圧縮している点です。`CAMERA_LOOK` は exiftool で
+RAW の Sony MakerNote を読み、既存のトーン操作
+(`EXPOSURE_EV` / `CONTRAST` / `SATURATION` / `SHADOWS` / `HIGHLIGHTS`) へ
+近似マッピングします。
+
+- `off`（既定）: 何もしません。従来と同じ画素・UserComment を出力します
+- `auto`: Sony RAW で DRO / CreativeStyle が取得できたときだけ適用します。
+  非 Sony・タグなし・exiftool なしの場合は従来どおり出力します
+  （`VERBOSE=1` で理由を表示）
+- `sony`: `auto` と同じですが、Sony 以外・タグなし・exiftool なしなどで
+  適用できなかったときに警告を表示します
+
+```sh
+# sunrise/DSC09135.ARW (CreativeStyle=Standard, DRO=Auto) の例
+CAMERA_LOOK=auto OUTPUT_MODE=srgb ./dt-ultrahdr.py sunrise/DSC09135.ARW out.jpg
+```
+
+主な近似内容:
+
+- CreativeStyle の基本ルック（`Standard` なら露出 +0.9 EV、コントラスト 0.35、
+  彩度 1.0。`Vivid` / `Neutral` / `Portrait` / `Landscape` なども定義）
+- DRO の追加補正（`Auto` なら露出 +0.45 EV、シャドウ +48、ハイライト -13。
+  `Off` は追加なし。`Standard` / `Lv1`〜`Lv5` は段階マップ）
+- CreativeStyle の `Contrast` / `Saturation` 調整値（-5〜+5）を基本値へ加算
+- `EXPOSURE_EV`（`auto` 以外を明示した場合）/ `CONTRAST` / `SATURATION` /
+  `SHADOWS` / `HIGHLIGHTS` を環境変数で明示した場合は、その項目だけ
+  カメラ由来値で上書きしません
+
+注意点:
+
+- Sony の DRO / CreativeStyle の内部トーンカーブは非公開のため、これは
+  完全再現ではなく近似です。係数はサンプルから調整した値で、シーンや機種に
+  よって最適値は変わります
+- カメラ側のシャープネス・明るさ調整・ピクチャーエフェクト・ノイズ軽減・
+  色味そのものは完全には再現しません。`Sharpness` / `Brightness` は
+  `VERBOSE=1` のログに表示し、未対応の `PictureProfile` / `PictureEffect`
+  には警告を出します
+- exiftool が必要です（Docker イメージには同梱済み）。Docker で使う場合は
+  更新後のイメージを再ビルドまたは再取得してください
+- `CAMERA_LOOK` が `off` 以外のとき、実際の適用結果を出力の
+  `camera_look` / `camera_look_applied` / `camera_style` / `camera_dro` に
+  記録します（HDR10 PNG では `Comment` チャンク）
 
 ### Imaging Edge の調整値に寄せる例
 
