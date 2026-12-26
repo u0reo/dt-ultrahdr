@@ -6,7 +6,8 @@
 ここでは `timelapse.sh` の使い方と、SDR（sRGB JPEG）から作る手順をまとめます。
 
 `timelapse.sh` は既定で Docker 版 ffmpeg を使い、`FFMPEG_LOCAL=1` でローカルの
-ffmpeg に切り替わります。
+ffmpeg に切り替わります。`PEAK_NITS` / `MAXFALL` は既定で `auto` になり、入力 PNG の
+16bit PQ 値から自動計算します（ホストに python3 と numpy が必要）。
 
 ## 出力形式の違い
 
@@ -41,11 +42,11 @@ done
 
 - 出力は `frames_hdr10/frame_0001.png` のような 4 桁連番になります。
 - ファイル名順に並べています。順番を変えたい場合は連番の振り方を調整してください。
-- 各画像の処理結果に `ピーク=xxxx.x nit` が表示されます。`timelapse.sh` の
-  `PEAK_NITS`（HDR メタデータ）を決める目安になります。
+- 各画像の処理結果に `ピーク=xxxx.x nit` が表示されます。`timelapse.sh` は既定で
+  入力 PNG から最大ピークと MaxFALL を自動計算するため、通常は手動指定不要です。
 - `HDR_MAX_NITS=auto`（既定）は PQ 上限の 10000 nit までクリップせず保持し、実際のピーク nit を表示します。
   明るさの上限を固定したい場合は `HDR_MAX_NITS=1000` のように数値で指定します（格子状のハイライトがその値でクリップされます）。
-  `HDR_MAX_NITS=1000` で現像した場合は `PEAK_NITS=1000` に揃えると整合します。
+  `HDR_MAX_NITS=1000` で現像した場合は PNG のピークが 1000 nit 前後に収まり、自動計算の `PEAK_NITS` もそれに合います。
 - 解像度は既定で元サイズ（`MAX_DIM=0`）です。縮小する場合だけ `MAX_DIM` を指定します
   （例: `MAX_DIM=2048`）。縮小すると HDR10 動画も軽くなります。
 - 16bit RGB PNG は 1 枚あたり数十 MB〜100 MB を超えることがあります。動画化が終わったら削除して構いません。
@@ -112,6 +113,8 @@ done | THREADS=4 xargs -0 -n 2 -P 4 sh -c '
 - レベルは指定せず、x265 が解像度・出力 fps・VBV から準拠レベルを自動選択します（後述）。
 - 出力サイズは `MAXRATE` で上限が決まります（目安: 秒数 × `MAXRATE` ÷ 8 ＋ バッファ余裕）。
 - 1 枚の表示ペースは `FPS_IN` で変えられます（「5. フレームレートの調整」参照）。
+- `PEAK_NITS` / `MAXFALL` は既定で入力 PNG から自動計算します（最大ピクセル輝度と、
+  BT.2020 線形輝度のフレーム平均の最大値）。整数を指定するとそちらで上書きします。
 
 ### 環境変数
 
@@ -124,13 +127,17 @@ done | THREADS=4 xargs -0 -n 2 -P 4 sh -c '
 | `CRF` | `22` | 画質（0..51）。小さいほど高画質・大容量 |
 | `MAXRATE` | `40M` | VBV 最大ビットレート。容量上限と自動レベル判定に使います |
 | `BUFSIZE` | `40M` | VBV バッファサイズ |
-| `PEAK_NITS` | `1000` | mastering display 最大輝度 / MaxCLL（nit） |
-| `MAXFALL` | `400` | MaxFALL（nit） |
+| `PEAK_NITS` | `auto` | mastering display 最大輝度 / MaxCLL（nit）。`auto` は入力 PNG の最大ピクセル輝度から自動計算。整数で上書き可 |
+| `MAXFALL` | `auto` | MaxFALL（nit）。`auto` は入力 PNG のフレーム平均輝度（BT.2020 線形）の最大から自動計算。整数で上書き可 |
 | `X265_EXTRA` | （空） | 追加の x265 パラメータ（コロン区切り） |
 | `FFMPEG_IMAGE` | `lscr.io/linuxserver/ffmpeg:latest` | Docker 版 ffmpeg イメージ |
 | `FFMPEG_LOCAL` | `0` | `1` で Docker を使わずローカルの ffmpeg を使う（libx265 対応が必要） |
 
 `./timelapse.sh` を引数なしで実行すると、この使い方と変数一覧が表示されます。
+`PEAK_NITS` / `MAXFALL` の自動計算にはホストの python3 と numpy を使います（Docker 実行時も
+ホスト側で実行）。両方を数値指定すると自動計算を省略できます。`MAXFALL` の自動計算は
+全フレームの全画素を PQ 逆変換するため、6K では時間がかかります。自動値は 16bit PQ 値から
+算出して整数 nit に切り上げます。`MAXFALL <= PEAK_NITS` を満たさない指定はエラーになります。
 
 ### レベルは指定せず VBV で自動選択させる
 
@@ -157,7 +164,7 @@ done | THREADS=4 xargs -0 -n 2 -P 4 sh -c '
 # 1 秒に 1 枚のペース、CRF 24、最大 20 Mbps
 FPS_IN=1 CRF=24 MAXRATE=20M BUFSIZE=20M ./timelapse.sh frames_hdr10 timelapse_hdr10.mp4
 
-# 現像ログのピークが 800 nit だった場合
+# メタデータを固定したい場合（通常は auto のままで可）
 PEAK_NITS=800 MAXFALL=300 ./timelapse.sh frames_hdr10 timelapse_hdr10.mp4
 
 # Docker を使わずローカル ffmpeg で（libx265 対応が必要）
@@ -177,7 +184,7 @@ FFMPEG_LOCAL=1 ./timelapse.sh frames_hdr10 timelapse_hdr10.mp4
 - `CONTRAST=0` にして EV を下げる方が、同じくらいの明るさでもノイズ・容量が減ります。
 - `DEHAZE` はノイズ軽減の後に掛かるため粒子を強調しやすいので、夜景では 0 が無難です。
 - `NOISE_REDUCTION` は PQ 変換前のリニア域で効くので容量削減効果が大きいです。
-- `HDR_MAX_NITS=1000` で現像するとピークが 1000 nit に収まり、`PEAK_NITS=1000` と整合します。
+- `HDR_MAX_NITS=1000` で現像するとピークが 1000 nit に収まり、自動計算の `PEAK_NITS` もそれに合います。
 
 ```sh
 OUTPUT_MODE=hdr10 CONTRAST=0 EXPOSURE_EV=1.0 BLACKS=0 DEHAZE=0 \
@@ -194,7 +201,7 @@ OUTPUT_MODE=hdr10 CONTRAST=0 EXPOSURE_EV=1.0 BLACKS=0 DEHAZE=0 \
 旧 PNG のまま（焼き込まれた粒子を抑えめに符号化）:
 
 ```sh
-CRF=27 PEAK_NITS=1000 MAXFALL=300 \
+CRF=27 \
 X265_EXTRA="aq-mode=3:aq-strength=0.8:psy-rd=0.2:psy-rdoq=0.2:nr-intra=300:nr-inter=300:ref=3:bframes=3:slices=4:keyint=120:min-keyint=30" \
 ./timelapse.sh frames_hdr10 timelapse_hdr10_6k.mp4
 ```
@@ -202,7 +209,7 @@ X265_EXTRA="aq-mode=3:aq-strength=0.8:psy-rd=0.2:psy-rdoq=0.2:nr-intra=300:nr-in
 再現像した PNG 向け（NR 済みなので弱め）:
 
 ```sh
-CRF=26 PEAK_NITS=1000 MAXFALL=300 \
+CRF=26 \
 X265_EXTRA="aq-mode=3:aq-strength=0.8:psy-rd=0.4:psy-rdoq=0.4:nr-intra=100:nr-inter=100:ref=3:bframes=3:slices=4:keyint=120:min-keyint=30" \
 ./timelapse.sh frames_hdr10 timelapse_hdr10_6k.mp4
 ```
@@ -216,7 +223,7 @@ X265_EXTRA="aq-mode=3:aq-strength=0.8:psy-rd=0.4:psy-rdoq=0.4:nr-intra=100:nr-in
 | `slices=4` | 1 フレームを 4 スライスに分割し、ソフトデコードのマルチコア並列性を向上（圧縮効率はわずかに低下） |
 | `keyint=120:min-keyint=30` | キーフレーム間隔を短くしてシークしやすくする（既定 250）。`keyint=60` にすると更に速いが I フレーム増でサイズ増 |
 | `CRF=26〜27` | 既定 22 から容量を抑える |
-| `PEAK_NITS` / `MAXFALL` | 現像ログの「ピーク=xxxx nit」に合わせる。`MAXFALL` はピークの 1/3〜1/2 程度が目安 |
+| `PEAK_NITS` / `MAXFALL` | 既定の `auto` で入力 PNG から自動計算。固定したい場合だけ数値指定。`MAXFALL` はピークではなくフレーム平均から決まる |
 
 6K30 はデコード負荷自体が高い（多くのハードウェアデコーダは Level 5.1 まで）ので、
 容量を下げても再生は重いままです。保存用マスターとは別に、再生用は
@@ -226,8 +233,11 @@ X265_EXTRA="aq-mode=3:aq-strength=0.8:psy-rd=0.4:psy-rdoq=0.4:nr-intra=100:nr-in
 ## 4. 手動で ffmpeg を叩く場合（`timelapse.sh` の中身）
 
 `timelapse.sh` の既定値（`FPS_IN=10`、`FPS_OUT=30`、`CRF=22`、
-`MAXRATE=40M`、`BUFSIZE=40M`、`PEAK_NITS=1000`、`MAXFALL=400`）と同じコマンドです。
-ショット別の追加は `-x265-params` の末尾にコロン区切りで足します。
+`MAXRATE=40M`、`BUFSIZE=40M`、`PEAK_NITS=auto`、`MAXFALL=auto`）に相当するコマンドです。
+ただし `PEAK_NITS` / `MAXFALL` は入力 PNG から自動計算されるため、下のコマンドでは
+例として 1000 / 400 を固定値で書いています。実際の入力に合わせる場合は、自動計算された値
+（または実測値）に置き換えてください。ショット別の追加は `-x265-params` の末尾に
+コロン区切りで足します。
 
 ローカル:
 
@@ -283,8 +293,10 @@ docker run --rm \
   - `colorprim=bt2020` / `transfer=smpte2084` / `colormatrix=bt2020nc` / `range=limited`
   - `master-display=...L(10000000,1)` … BT.2020 の色域、最小 0.0001 nit、最大 1000 nit。
     `PEAK_NITS=1000` の場合は `1000 × 10000 = 10000000`（0.0001 nit 単位）。
-  - `max-cll=1000,400` … MaxCLL / MaxFALL（nits）。現像ログのピークに合わせて調整します
-    （厳密な値が不要なら `max-cll` 自体を省略しても構いません）。
+    `auto` では入力 PNG から求めた最大ピーク nit が入ります。
+  - `max-cll=1000,400` … MaxCLL / MaxFALL（nits）。`auto` では入力 PNG から求めた
+    最大ピクセル輝度 / 最大フレーム平均輝度が入ります（厳密な値が不要なら `max-cll` 自体を
+    省略しても構いません）。
   - `repeat-headers=1` … 各キーフレームに VPS/SPS/PPS を入れて再生互換性を上げます。
   - `aud=1` … 各フレーム先頭に Access Unit Delimiter を入れ、一部の機器・編集ソフトの互換性を上げます。
   - `open-gop=0` … クローズド GOP。シーク・編集・頭出しが確実になります。
@@ -294,10 +306,10 @@ docker run --rm \
 - `-tag:v hvc1` … Apple 環境（QuickTime / Safari / iOS など）での再生互換用。
 - `-movflags +faststart` … MP4 の moov を先頭へ移動し、ストリーミング再生しやすくします。
 
-`max-cll` と mastering display の輝度は、1. の実行時に表示された最大ピーク nit を目安に決めてください。
-たとえば 1000 nit 級に収めるなら `L(10000000,1)` と `max-cll=1000,...`、800 nit 級なら
-`L(8000000,1)` と `max-cll=800,...` です。`HDR_MAX_NITS=1000` で現像した場合は
-ピークが 1000 nit を超えないので、`PEAK_NITS=1000` に揃えると整合します。
+`max-cll` と mastering display の輝度は、`timelapse.sh` では入力 PNG から自動計算します。
+手動で ffmpeg を叩く場合は、`PEAK_NITS` / `MAXFALL` に相当する値を `L(...)` と
+`max-cll=...,...` に反映してください。`HDR_MAX_NITS=1000` で現像した場合はピークが
+1000 nit 前後に収まり、`L(10000000,1)` と `max-cll=1000,...` が目安になります。
 
 ## 5. フレームレートの調整
 
@@ -420,6 +432,9 @@ ffprobe -v error -show_entries format=duration,size,bit_rate -of default=nw=1 ti
   （例: 1080p30 なら `15M/15M` で Level 4.1 Main）。
 - **連番生成が重い・容量が大きい**: `hdr10` の PNG は 16bit RGB なので 1 枚あたり数十 MB〜100 MB を超えることがあります。
   動画化が終わったら PNG 連番は削除しても構いません。並列現像は「1.」を参照してください。
+- **自動計算で python3 / numpy のエラーになる**: `PEAK_NITS` / `MAXFALL` は既定で `auto` のため、
+  自動計算にホストの python3 と numpy を使います（Docker 実行時もホスト側）。導入できない場合は
+  `PEAK_NITS=1000 MAXFALL=400` のように両方を数値指定すると自動計算を省略できます。
 - **`HDR_MAX_NITS` とメタデータ**: 既定の `auto` は HDR10 では 10000 nit を上限に保持し、実際のピーク nit を表示します。
-  `timelapse.sh` の `PEAK_NITS` / `MAXFALL` は、現像ログのピークに合わせて指定してください。
-  視覚的なピークを抑えたい場合は `HDR_MAX_NITS=1000` などで現像し、`PEAK_NITS=1000` に揃えます。
+  `timelapse.sh` は `PEAK_NITS` / `MAXFALL` を既定で入力 PNG から自動計算します。固定したい場合だけ数値指定してください。
+  視覚的なピークを抑えたい場合は `HDR_MAX_NITS=1000` などで現像すると、自動計算の `PEAK_NITS` も 1000 nit 前後になります。
